@@ -1,0 +1,18 @@
+package com.harness.eval;
+
+import java.util.List;
+
+/**
+ * PART 1: The dataset case definition.
+ */
+public record TestCase(
+        String id,
+        String input,
+        String expected,
+        String trap,
+        List<String> tags
+) {
+    public TestCase(String id, String input, String expected, String trap, String... tags) {
+        this(id, input, expected, trap, List.of(tags));
+    }
+}
