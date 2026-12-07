@@ -1,102 +1,65 @@
-# mini-ai-harness (Java 21 + LangChain4j + Playwright Edition)
+# basically-ai-harness
 
-A minimal Java 21 implementation of two kinds of AI harness — an **eval harness** and an **agent harness** — built with **LangChain4j**, **Playwright for Java**, and **Gradle**.
+基于 **Java 21 + LangChain4j + Playwright** 实现的极简 AI Harness 示例项目，用于展示 **Eval Harness（模型评测框架）** 与 **Agent Harness（浏览器智能体框架）** 的核心架构，并附带 8 节可离线运行的 JUnit 5 教程测试。
 
-This branch (`langChain4j`) brings the exact harness engineering architecture of `mini-ai-harness` to the JVM, using idiomatic Java 21 features (`record`, `sealed interface`, exhaustive `switch` pattern matching, `AutoCloseable` / `try-with-resources`, and virtual threads) alongside an 8-lesson offline JUnit 5 tutorial suite.
+## 核心模块
 
----
-
-## Architecture Mapping
-
-| Layer | TypeScript (`pi-sdk` branch) | Java 21 (`langChain4j` branch) |
+| 模块 | 路径 | 说明 |
 |---|---|---|
-| **Model & Auth** | `@earendil-works/pi-ai` (`openrouterProvider`) | LangChain4j `ChatModel` + `OpenAiChatModel` (`ModelFactory.openRouter`) |
-| **Tools** | `defineTool()` + `typebox` | LangChain4j `@Tool` / `@P` + `ToolDefinition` (`BrowserTools`) |
-| **Environment** | `BrowserSession` + `try / finally` | `BrowserEnvironment extends AutoCloseable` + `try-with-resources` (`BrowserSession`) |
-| **Context** | `DefaultResourceLoader` + `context` hook | `ContextManager` + `HarnessExtension.onContext` window trimming |
-| **Extensions** | Pi `ExtensionFactory` (`tool_call`, `tool_result`, `context`, `turn_end`) | `HarnessExtension` interface (`beforeToolCall`, `afterToolResult`, `onContext`, `onTurnEnd`) |
-| **Guardrails** | Composable `GuardrailFn` + `ctx.abort()` | `@FunctionalInterface Guardrail` + `Guardrail.asExtension(...)` |
-| **Events** | `AgentSessionEvent` + `session.subscribe()` | Java 21 `sealed interface AgentEvent` + `AgentSession.subscribe()` |
-| **Offline Tests** | `fauxProvider()` + `node:test` | `FauxChatModel implements ChatModel` + JUnit 5 (8 lessons, 20 tests) |
+| **Eval Harness** | `src/main/java/com/harness/eval/` | 基于 Java 21 虚拟线程并发评测多个 OpenRouter 模型，检验准确率与陷阱题 |
+| **Agent Harness** | `src/main/java/com/harness/agent/` | 完整 Agent 生命周期：Playwright 浏览器环境（`AutoCloseable`）、7 个 `@Tool` 浏览器工具、上下文裁剪、生命周期扩展（`HarnessExtension`）、护栏（`Guardrail`）、密封事件流（`AgentEvent`）、结果校验与重试 |
+| **离线教程测试** | `src/test/java/com/harness/` | `Lesson01`–`Lesson08`（共 20 个 JUnit 5 用例），基于 `FauxChatModel` 与 `MockBrowserSession`，无需 API Key 或真实浏览器 |
 
----
+## 快速开始
 
-## Project Layout
+### 环境要求
 
-```text
-build.gradle.kts
-settings.gradle.kts
-src/
-├── main/java/com/harness/
-│   ├── eval/                          ← Eval Harness (LangChain4j ChatModel + Virtual Threads)
-│   │   ├── TestCase.java
-│   │   ├── Dataset.java
-│   │   ├── EvalModel.java
-│   │   ├── Scorers.java
-│   │   ├── EvalRunner.java
-│   │   └── EvalMain.java
-│   └── agent/                         ← Agent Harness (LangChain4j + Playwright)
-│       ├── BrowserEnvironment.java    ← AutoCloseable environment boundary
-│       ├── BrowserSession.java        ← Playwright Chromium implementation
-│       ├── ToolDefinition.java        ← LangChain4j ToolSpecification + ToolExecutor wrapper
-│       ├── BrowserTools.java          ← 7 @Tool-annotated browser tools + hooks
-│       ├── ModelFactory.java          ← OpenRouter OpenAiChatModel builder
-│       ├── HarnessExtension.java      ← Lifecycle hooks (onContext/beforeToolCall/afterToolResult/onTurnEnd)
-│       ├── ContextManager.java        ← System prompt + context trimming extension
-│       ├── Guardrail.java             ← Composable guardrails + extension adapter
-│       ├── AgentEvent.java            ← Java 21 sealed event hierarchy
-│       ├── AgentSession.java          ← Stateful tool-calling session
-│       ├── AgentLoop.java             ← Event-stream trace collector
-│       ├── AgentHarness.java          ← Environment lifecycle, auto-login, verify, retry
-│       └── AgentMain.java             ← Entrypoint
-└── test/java/com/harness/             ← 8-lesson interactive offline JUnit 5 tutorial
-    ├── support/FauxChatModel.java
-    ├── support/MockBrowserSession.java
-    ├── Lesson01ModelBasicsTest.java
-    ├── Lesson02FirstSessionTest.java
-    ├── Lesson03SystemPromptAndIsolationTest.java
-    ├── Lesson04CustomToolsTest.java
-    ├── Lesson05EventsAndTracingTest.java
-    ├── Lesson06ExtensionsLifecycleTest.java
-    ├── Lesson07GuardrailsAndEarlyStopTest.java
-    └── Lesson08CompleteHarnessTest.java
-```
+- **JDK 21+**（项目内置 Gradle Wrapper `./gradlew`，无需额外安装 Gradle）
 
----
-
-## Quick Start
-
-### 1. Run all 8 interactive lessons (no API key or browser needed!)
+### 1. 运行离线教程测试（零外部依赖）
 
 ```sh
+# 运行全部 8 节教程测试
 ./gradlew test
-```
 
-Or run a single lesson:
-
-```sh
+# 运行单节测试
 ./gradlew test --tests "com.harness.Lesson06ExtensionsLifecycleTest"
 ```
 
-### 2. Run against real OpenRouter models & Chromium
+### 2. 运行真实模型与浏览器示例
 
 ```sh
+# 1. 配置环境变量
 cp .env.example .env
-# add your OPENROUTER_API_KEY in .env
+# 在 .env 中填入 OPENROUTER_API_KEY（可选配置 MODEL、HN_USERNAME、HN_PASSWORD）
 
-# Install Playwright Chromium binary once
+# 2. 首次运行需安装 Playwright Chromium
 ./gradlew installPlaywright
 
-# Run the Eval Harness
+# 3. 运行 Eval Harness（多模型并发评测）
 ./gradlew runEval
 
-# Run the Browser Agent Harness
+# 4. 运行 Agent Harness（操作 Hacker News）
 MODEL=openai/gpt-4o-mini ./gradlew runAgent
 ```
 
----
+## 环境变量
 
-## Requirements
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `OPENROUTER_API_KEY` | 运行真实模型时必填 | OpenRouter API Key |
+| `MODEL` | 否 | 覆盖 Agent 使用的 OpenRouter 模型 ID（默认 `openai/gpt-3.5-turbo-0613`） |
+| `HN_USERNAME` / `HN_PASSWORD` | 否 | Hacker News 自动登录重定向凭据 |
 
-- **JDK 21+**
-- **Gradle Wrapper** included (`./gradlew`) — no separate Gradle installation needed.
+## 分支说明
+
+| 分支 | 技术栈 |
+|---|---|
+| `langChain4j`（默认） | Java 21 + LangChain4j + Playwright + Gradle |
+| `spring-ai` | Java 21 + Spring AI 2.0 + Playwright + Gradle |
+| `pi-sdk` | TypeScript + Pi SDK |
+| `0` | 原始极简 TypeScript 版本 |
+
+## License
+
+[MIT](./LICENSE)
