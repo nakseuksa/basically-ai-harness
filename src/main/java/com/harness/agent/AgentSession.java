@@ -5,6 +5,7 @@ import org.springframework.ai.chat.client.ChatClientRequest;
 import org.springframework.ai.chat.client.ChatClientResponse;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
+import org.springframework.ai.chat.client.advisor.api.Advisor;
 import org.springframework.ai.chat.client.advisor.api.CallAdvisor;
 import org.springframework.ai.chat.client.advisor.api.CallAdvisorChain;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -14,25 +15,22 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
-import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
-import org.springframework.ai.tool.definition.ToolDefinition;
-import org.springframework.ai.tool.metadata.ToolMetadata;
-import tools.jackson.databind.ObjectMapper;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * v05 Spring AI 2.0 AgentSession（加入内层 HarnessTraceAdvisor 与事件流 subscribe/emit）。
+ * v06 Spring AI 2.0 AgentSession（加入 ToolInterceptor 工具装饰器链与自定义 CallAdvisor 扩展）。
  */
 public final class AgentSession implements AutoCloseable {
     public static final int TRACE_ADVISOR_ORDER = ToolCallingAdvisor.DEFAULT_ORDER + 300;
-    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final String conversationId = UUID.randomUUID().toString();
     private final String systemPrompt;
@@ -40,6 +38,7 @@ public final class AgentSession implements AutoCloseable {
     private final ChatClient chatClient;
     private final List<String> activeToolNames;
     private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<>();
+    private final AtomicInteger consecutiveToolErrors = new AtomicInteger(0);
 
     private boolean disposed = false;
     private String lastAssistantText;
@@ -52,18 +51,30 @@ public final class AgentSession implements AutoCloseable {
         this.systemPrompt = builder.systemPrompt != null ? builder.systemPrompt : ContextManager.SYSTEM_PROMPT;
         this.chatMemory = MessageWindowChatMemory.builder().maxMessages(100).build();
 
+        List<ToolInterceptor> interceptors = List.copyOf(builder.toolInterceptors);
         List<ToolCallback> wrappedTools = builder.tools.stream()
-                .map(this::wrapObservableTool)
+                .map(cb -> ToolInterceptor.wrap(cb, interceptors, event -> {
+                    if (event instanceof AgentEvent.ToolExecutionEnd end) {
+                        if (end.isError()) {
+                            consecutiveToolErrors.incrementAndGet();
+                        } else {
+                            consecutiveToolErrors.set(0);
+                        }
+                    }
+                    emit(event);
+                }))
                 .toList();
         this.activeToolNames = wrappedTools.stream()
                 .map(cb -> cb.getToolDefinition().name())
                 .toList();
 
+        List<Advisor> advisors = new ArrayList<>();
+        advisors.add(MessageChatMemoryAdvisor.builder(chatMemory).build());
+        advisors.add(createTraceAdvisor());
+        advisors.addAll(builder.advisors);
+
         ChatClient.Builder clientBuilder = ChatClient.builder(builder.model)
-                .defaultAdvisors(
-                        MessageChatMemoryAdvisor.builder(chatMemory).build(),
-                        createTraceAdvisor()
-                );
+                .defaultAdvisors(advisors);
         if (!systemPrompt.isBlank()) {
             clientBuilder.defaultSystem(systemPrompt);
         }
@@ -108,6 +119,7 @@ public final class AgentSession implements AutoCloseable {
             throw new IllegalStateException("AgentSession is not thread-safe and does not support concurrent prompt() calls.");
         }
         this.lastAssistantText = null;
+        this.consecutiveToolErrors.set(0);
         this.pendingTurnIndex = 0;
         this.pendingAssistantMessage = null;
         this.pendingToolCount = 0;
@@ -198,76 +210,18 @@ public final class AgentSession implements AutoCloseable {
         }
     }
 
-    private ToolCallback wrapObservableTool(ToolCallback delegate) {
-        return new ToolCallback() {
-            @Override
-            public ToolDefinition getToolDefinition() {
-                return delegate.getToolDefinition();
-            }
-
-            @Override
-            public ToolMetadata getToolMetadata() {
-                return delegate.getToolMetadata();
-            }
-
-            @Override
-            public String call(String toolInput) {
-                return call(toolInput, null);
-            }
-
-            @Override
-            public String call(String toolInput, ToolContext toolContext) {
-                String name = delegate.getToolDefinition().name();
-                String args = toolInput != null ? toolInput : "{}";
-                emit(new AgentEvent.ToolExecutionStart(name, args));
-                String result;
-                boolean isError = false;
-                try {
-                    String raw = toolContext != null
-                            ? delegate.call(args, toolContext)
-                            : delegate.call(args);
-                    result = unwrapJsonString(raw);
-                } catch (Exception err) {
-                    Throwable root = unwrap(err);
-                    result = "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
-                    isError = true;
-                }
-                emit(new AgentEvent.ToolExecutionEnd(name, args, result, isError));
-                return result;
-            }
-        };
-    }
-
     private void emit(AgentEvent event) {
         for (Consumer<AgentEvent> listener : listeners) {
             listener.accept(event);
         }
     }
 
-    private static String unwrapJsonString(String raw) {
-        if (raw == null) return "";
-        if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            try {
-                return JSON.readValue(raw, String.class);
-            } catch (Exception ignored) {
-                return raw;
-            }
-        }
-        return raw;
-    }
-
-    private static Throwable unwrap(Throwable t) {
-        Throwable cur = t;
-        while (cur.getCause() != null && cur.getCause() != cur) {
-            cur = cur.getCause();
-        }
-        return cur;
-    }
-
     public static final class Builder {
         private ChatModel model;
         private String systemPrompt = ContextManager.SYSTEM_PROMPT;
         private List<ToolCallback> tools = List.of();
+        private List<ToolInterceptor> toolInterceptors = List.of();
+        private List<Advisor> advisors = List.of();
 
         public Builder model(ChatModel model) {
             this.model = model;
@@ -281,6 +235,16 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder tools(List<ToolCallback> tools) {
             this.tools = tools != null ? List.copyOf(tools) : List.of();
+            return this;
+        }
+
+        public Builder toolInterceptors(List<ToolInterceptor> interceptors) {
+            this.toolInterceptors = interceptors != null ? List.copyOf(interceptors) : List.of();
+            return this;
+        }
+
+        public Builder advisors(List<Advisor> advisors) {
+            this.advisors = advisors != null ? List.copyOf(advisors) : List.of();
             return this;
         }
 
