@@ -12,9 +12,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createModelRuntime, resolveModel } from "./2-model.js";
 import {
+  createContextTrimExtension,
   createHarnessResourceLoader,
   createSessionManager,
   createSettingsManager,
+  createToolOutputTruncateExtension,
+  DEFAULT_MAX_TOOL_OUTPUT_CHARS,
+  MAX_CONTEXT_MESSAGES,
   SYSTEM_PROMPT,
 } from "./3-context.js";
 
@@ -30,6 +34,7 @@ export type LoopIteration = {
   outcome: "tool_calls" | "answer";
   toolEvents: ToolEvent[];
   contextSize: number;
+  contextTrimmed: boolean;
 };
 
 export type LoopResult = {
@@ -41,6 +46,8 @@ export type LoopResult = {
 
 export type LoopOptions = {
   systemPrompt?: string;
+  maxContextMessages?: number;
+  maxToolOutputChars?: number;
   modelRuntime?: ModelRuntime;
   cwd?: string;
   extensions?: ExtensionFactory[];
@@ -80,14 +87,29 @@ export async function runLoop(
   let currentToolEvents: ToolEvent[] = [];
   let pendingToolArgs = new Map<string, Record<string, unknown>>();
   let turnContextSize = 0;
+  let turnTrimmed = false;
   let modelError: string | null = null;
 
-  // AUD-026：注册在扩展管线末尾，记录真正发送给模型的最终上下文消息数（位于裁剪/压缩之后）
+  // AUD-026：注册在裁剪之后，记录真正发给模型的最终上下文消息条数
   const postContextSizeTracker: ExtensionFactory = (pi) => {
     pi.on("context", (event) => {
       turnContextSize = event.messages.length;
     });
   };
+
+  const extensionFactories: ExtensionFactory[] = [
+    ...(options.extensions ?? []),
+    createToolOutputTruncateExtension(
+      options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS
+    ),
+    createContextTrimExtension(
+      options.maxContextMessages ?? MAX_CONTEXT_MESSAGES,
+      () => {
+        turnTrimmed = true;
+      }
+    ),
+    postContextSizeTracker,
+  ];
 
   const settingsManager = createSettingsManager();
   const sessionManager = createSessionManager(cwd);
@@ -95,7 +117,7 @@ export async function runLoop(
     cwd,
     systemPrompt: options.systemPrompt ?? SYSTEM_PROMPT,
     settingsManager,
-    extensionFactories: [...(options.extensions ?? []), postContextSizeTracker],
+    extensionFactories,
   });
 
   const { session } = await createAgentSession({
@@ -116,6 +138,7 @@ export async function runLoop(
         currentToolEvents = [];
         pendingToolArgs = new Map();
         turnContextSize = session.messages.length;
+        turnTrimmed = false;
         break;
       }
       case "message_end": {
@@ -152,6 +175,7 @@ export async function runLoop(
           outcome: currentToolEvents.length > 0 ? "tool_calls" : "answer",
           toolEvents: [...currentToolEvents],
           contextSize: turnContextSize,
+          contextTrimmed: turnTrimmed,
         });
         break;
       }
