@@ -81,6 +81,13 @@ tasks.register<JavaExec>("runAgent") {
     mainClass.set("com.harness.agent.AgentMain")
 }
 
+tasks.register<JavaExec>("runCodingAgent") {
+    group = "harness"
+    description = "Run the Coding Workspace Harness against a temporary buggy sandbox project"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.harness.coding.CodingMain")
+}
+
 tasks.register<JavaExec>("installPlaywright") {
     group = "harness"
     description = "Install Playwright Chromium browser binary"
