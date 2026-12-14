@@ -1,4 +1,5 @@
 import {
+  contentText,
   type Api,
   type AssistantMessage,
   type Model,
@@ -21,6 +22,11 @@ import {
   MAX_CONTEXT_MESSAGES,
   SYSTEM_PROMPT,
 } from "./3-context.js";
+import {
+  createGuardrailsExtension,
+  defaultGuardrails,
+  type GuardrailFn,
+} from "./4-guardrails.js";
 
 export type ToolEvent = {
   tool: string;
@@ -41,13 +47,15 @@ export type LoopResult = {
   answer: string;
   iterations: number;
   trace: LoopIteration[];
-  stoppedBy: "model";
+  stoppedBy: "model" | "guardrail" | "success";
 };
 
 export type LoopOptions = {
   systemPrompt?: string;
   maxContextMessages?: number;
   maxToolOutputChars?: number;
+  guardrails?: GuardrailFn;
+  afterToolExecution?: (toolName: string) => Promise<ToolEvent | null>;
   modelRuntime?: ModelRuntime;
   cwd?: string;
   extensions?: ExtensionFactory[];
@@ -86,8 +94,10 @@ export async function runLoop(
   const trace: LoopIteration[] = [];
   let currentToolEvents: ToolEvent[] = [];
   let pendingToolArgs = new Map<string, Record<string, unknown>>();
+  let pendingExtraEvents = new Map<string, ToolEvent>();
   let turnContextSize = 0;
   let turnTrimmed = false;
+  let guardrailTrip: { reason: string; kind: "guardrail" | "success" } | null = null;
   let modelError: string | null = null;
 
   // AUD-026：注册在裁剪之后，记录真正发给模型的最终上下文消息条数
@@ -97,8 +107,16 @@ export async function runLoop(
     });
   };
 
+  // AUD-007 & AUD-026：统一三栈管线顺序：
+  // 用户扩展（如 Compaction / SQL 门禁 / 脱敏） -> Guardrail -> Truncate -> Trim -> Trace(contextSize)
   const extensionFactories: ExtensionFactory[] = [
     ...(options.extensions ?? []),
+    createGuardrailsExtension(
+      options.guardrails ?? defaultGuardrails,
+      (reason, kind) => {
+        guardrailTrip = { reason, kind };
+      }
+    ),
     createToolOutputTruncateExtension(
       options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS
     ),
@@ -110,6 +128,28 @@ export async function runLoop(
     ),
     postContextSizeTracker,
   ];
+
+  if (options.afterToolExecution) {
+    const afterTool = options.afterToolExecution;
+    extensionFactories.push((pi) => {
+      pi.on("tool_result", async (event) => {
+        // AUD-014：跳过执行报错或被权限门禁拦截的工具调用，避免误触发后置副作用
+        if (event.isError) {
+          return undefined;
+        }
+        const extra = await afterTool(event.toolName);
+        if (!extra) return undefined;
+        // AUD-014：暂存到 pendingExtraEvents，在 tool_execution_end 紧随主事件之后写入 Trace
+        pendingExtraEvents.set(event.toolCallId, extra);
+        return {
+          content: [
+            ...event.content,
+            { type: "text", text: `\n[${extra.tool}] ${extra.result}` },
+          ],
+        };
+      });
+    });
+  }
 
   const settingsManager = createSettingsManager();
   const sessionManager = createSessionManager(cwd);
@@ -137,6 +177,7 @@ export async function runLoop(
       case "turn_start": {
         currentToolEvents = [];
         pendingToolArgs = new Map();
+        pendingExtraEvents = new Map();
         turnContextSize = session.messages.length;
         turnTrimmed = false;
         break;
@@ -167,16 +208,31 @@ export async function runLoop(
           result: extractToolResultText(event.result),
           isError: event.isError,
         });
+        const extra = pendingExtraEvents.get(event.toolCallId);
+        if (extra) {
+          pendingExtraEvents.delete(event.toolCallId);
+          currentToolEvents.push(extra);
+        }
         break;
       }
       case "turn_end": {
-        trace.push({
-          index: trace.length + 1,
-          outcome: currentToolEvents.length > 0 ? "tool_calls" : "answer",
-          toolEvents: [...currentToolEvents],
-          contextSize: turnContextSize,
-          contextTrimmed: turnTrimmed,
-        });
+        const msg =
+          event.message.role === "assistant"
+            ? (event.message as AssistantMessage)
+            : undefined;
+        const emptyAbortedTurn =
+          msg?.stopReason === "aborted" &&
+          currentToolEvents.length === 0 &&
+          contentText(msg.content).trim() === "";
+        if (!emptyAbortedTurn) {
+          trace.push({
+            index: trace.length + 1,
+            outcome: currentToolEvents.length > 0 ? "tool_calls" : "answer",
+            toolEvents: [...currentToolEvents],
+            contextSize: turnContextSize,
+            contextTrimmed: turnTrimmed,
+          });
+        }
         break;
       }
     }
@@ -185,9 +241,21 @@ export async function runLoop(
   const unsubscribe = session.subscribe(handleEvent);
   try {
     await session.prompt(task);
+
+    if (guardrailTrip) {
+      const trip = guardrailTrip as { reason: string; kind: "guardrail" | "success" };
+      return {
+        answer: trip.reason,
+        iterations: trace.length,
+        trace,
+        stoppedBy: trip.kind,
+      };
+    }
+
     if (modelError) {
       throw new Error(modelError);
     }
+
     return {
       answer: session.getLastAssistantText() ?? "(no response)",
       iterations: trace.length,
