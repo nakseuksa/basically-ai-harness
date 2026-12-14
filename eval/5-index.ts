@@ -27,7 +27,7 @@ function printRun(run: EvalRun): void {
     run.results.map((r) => ({
       id: r.id,
       passed: r.passed ? "✓" : "✗",
-      felForTrap: r.felForTrap ? "🪤" : "",
+      fellForTrap: r.fellForTrap ? "🪤" : "",
       expected: r.expected,
       actual: r.actual,
       latencyMs: r.latencyMs,
@@ -41,7 +41,7 @@ function printComparison(runs: EvalRun[]): void {
     runs.map((run) => ({
       model: run.model,
       passed: `${run.passed} / ${run.total}`,
-      traps: run.results.filter((r) => r.felForTrap).length,
+      traps: run.results.filter((r) => r.fellForTrap).length,
       avgScore: run.avgScore.toFixed(2),
       avgLatencyMs: run.avgLatencyMs.toFixed(0),
     }))
