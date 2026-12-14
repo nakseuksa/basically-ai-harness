@@ -6,13 +6,14 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * v05 AgentLoop：订阅 AgentSession 发出的强类型事件流，
- * 将一次完整的智能体执行自动归档为结构化 Trace（LoopResult）。
+ * v06 AgentLoop（支持注入 HarnessExtension 链并感知扩展触发的安全中止）。
  */
 public final class AgentLoop {
 
     public enum StoppedBy {
-        MODEL
+        MODEL,
+        GUARDRAIL,
+        SUCCESS
     }
 
     public record ToolEvent(String tool, String arguments, String result, boolean isError) {
@@ -35,7 +36,10 @@ public final class AgentLoop {
             StoppedBy stoppedBy
     ) {}
 
-    public record LoopOptions(String systemPrompt) {
+    public record LoopOptions(
+            String systemPrompt,
+            List<HarnessExtension> extensions
+    ) {
         public static Builder builder() {
             return new Builder();
         }
@@ -46,14 +50,20 @@ public final class AgentLoop {
 
         public static final class Builder {
             private String systemPrompt = ContextManager.SYSTEM_PROMPT;
+            private List<HarnessExtension> extensions = List.of();
 
             public Builder systemPrompt(String systemPrompt) {
                 this.systemPrompt = systemPrompt;
                 return this;
             }
 
+            public Builder extensions(List<HarnessExtension> extensions) {
+                this.extensions = extensions != null ? List.copyOf(extensions) : List.of();
+                return this;
+            }
+
             public LoopOptions build() {
-                return new LoopOptions(systemPrompt);
+                return new LoopOptions(systemPrompt, extensions);
             }
         }
     }
@@ -78,6 +88,7 @@ public final class AgentLoop {
                 .model(model)
                 .systemPrompt(options.systemPrompt())
                 .tools(tools)
+                .extensions(options.extensions())
                 .build()) {
 
             Runnable unsubscribe = session.subscribe(event -> {
@@ -108,6 +119,19 @@ public final class AgentLoop {
 
             try {
                 session.prompt(task);
+
+                if (session.isAborted()) {
+                    StoppedBy stoppedBy = session.getAbortKind() == HarnessExtension.AbortKind.SUCCESS
+                            ? StoppedBy.SUCCESS
+                            : StoppedBy.GUARDRAIL;
+                    return new LoopResult(
+                            session.getAbortReason() != null ? session.getAbortReason() : "(aborted)",
+                            trace.size(),
+                            List.copyOf(trace),
+                            stoppedBy
+                    );
+                }
+
                 String answer = session.getLastAssistantText();
                 return new LoopResult(
                         answer != null ? answer : "(no response)",

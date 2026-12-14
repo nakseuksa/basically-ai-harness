@@ -7,9 +7,11 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.invocation.InvocationContext;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.service.tool.ToolExecutionResult;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,14 +21,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
- * v05 有状态 AgentSession（加入可观测事件流 subscribe / emit；单会话非线程安全）：
- *  - 在循环每个关键节点发出强类型 AgentEvent，彻底打破工具循环“黑盒”
- *  - 通过 try/finally 保证模型异常时也完整发出 AgentEnd / AgentSettled
- *  - close() 时自动清理所有监听器，防止内存泄漏
+ * v06 微内核 AgentSession（完整支持 HarnessExtension 四大生命周期切面与安全中止）：
+ *  - onContext       -> 调模型前上下文改写/检查
+ *  - beforeToolCall  -> 权限门禁，拦截危险工具调用
+ *  - afterToolResult -> 脱敏/截断/副作用处理
+ *  - onTurnEnd       -> 轮次结束检查与早停
  */
 public final class AgentSession implements AutoCloseable {
     private final String sessionId = UUID.randomUUID().toString();
@@ -34,13 +36,19 @@ public final class AgentSession implements AutoCloseable {
     private final String systemPrompt;
     private final Map<String, ToolDefinition> toolsByName;
     private final List<ToolSpecification> toolSpecifications;
+    private final List<HarnessExtension> extensions;
+
     private final List<ChatMessage> history = new ArrayList<>();
     private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<>();
-    private final AtomicBoolean inFlight = new AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private int promptStartIndex = 0;
     private boolean disposed = false;
+    private boolean aborted = false;
+    private String abortReason;
+    private HarnessExtension.AbortKind abortKind;
     private int completedIterations = 0;
+    private int consecutiveToolErrors = 0;
 
     private AgentSession(Builder builder) {
         this.model = Objects.requireNonNull(builder.model, "model must not be null");
@@ -56,6 +64,7 @@ public final class AgentSession implements AutoCloseable {
         }
         this.toolsByName = Collections.unmodifiableMap(map);
         this.toolSpecifications = List.copyOf(specs);
+        this.extensions = List.copyOf(builder.extensions);
     }
 
     public static Builder builder() {
@@ -79,6 +88,18 @@ public final class AgentSession implements AutoCloseable {
         return systemPrompt;
     }
 
+    public boolean isAborted() {
+        return aborted;
+    }
+
+    public String getAbortReason() {
+        return abortReason;
+    }
+
+    public HarnessExtension.AbortKind getAbortKind() {
+        return abortKind;
+    }
+
     public String getLastAssistantText() {
         for (int i = history.size() - 1; i >= promptStartIndex; i--) {
             if (history.get(i) instanceof AiMessage ai && ai.text() != null && !ai.text().isEmpty()) {
@@ -96,17 +117,58 @@ public final class AgentSession implements AutoCloseable {
             throw new IllegalStateException("AgentSession is not thread-safe and does not support concurrent prompt() calls.");
         }
 
+        this.aborted = false;
+        this.abortReason = null;
+        this.abortKind = null;
         this.completedIterations = 0;
+        this.consecutiveToolErrors = 0;
         this.promptStartIndex = history.size();
+
         history.add(UserMessage.from(userText));
 
+        HarnessExtension.SessionContext ctx = new HarnessExtension.SessionContext() {
+            @Override
+            public int completedIterations() {
+                return completedIterations;
+            }
+
+            @Override
+            public int consecutiveToolErrors() {
+                return consecutiveToolErrors;
+            }
+
+            @Override
+            public List<ChatMessage> messages() {
+                return List.copyOf(history);
+            }
+
+            @Override
+            public boolean isAborted() {
+                return aborted;
+            }
+
+            @Override
+            public void abort(String reason, HarnessExtension.AbortKind kind) {
+                aborted = true;
+                abortReason = reason;
+                abortKind = kind != null ? kind : HarnessExtension.AbortKind.GUARDRAIL;
+            }
+        };
+
         emit(new AgentEvent.AgentStart());
-        boolean failed = false;
-        String failureReason = null;
+        boolean threw = false;
+        String thrownMessage = null;
 
         try {
-            while (true) {
+            while (!aborted) {
+                // 1. 执行 onContext 扩展链（摘要压缩、护栏检查、滑动裁剪）
                 List<ChatMessage> contextMessages = List.copyOf(history);
+                for (HarnessExtension ext : extensions) {
+                    contextMessages = ext.onContext(contextMessages, ctx);
+                    if (aborted) break;
+                }
+                if (aborted) break;
+
                 int turnIndex = completedIterations + 1;
                 emit(new AgentEvent.TurnStart(turnIndex, contextMessages.size()));
 
@@ -127,56 +189,104 @@ public final class AgentSession implements AutoCloseable {
 
                 emit(new AgentEvent.AssistantResponse(aiMessage, response.finishReason()));
 
+                // 2. 无工具调用 -> 本轮直接给出最终回答
                 if (!aiMessage.hasToolExecutionRequests()) {
                     completedIterations++;
                     emit(new AgentEvent.TurnEnd(turnIndex, aiMessage, 0));
+                    for (HarnessExtension ext : extensions) {
+                        ext.onTurnEnd(completedIterations, List.copyOf(history), ctx);
+                    }
                     break;
                 }
 
+                // 3. 逐个执行工具调用（前置门禁 beforeToolCall -> 执行 -> 后置加工 afterToolResult）
                 List<ToolExecutionRequest> requests = aiMessage.toolExecutionRequests();
+                int executedCount = 0;
                 for (ToolExecutionRequest request : requests) {
+                    if (aborted) {
+                        history.add(ToolExecutionResultMessage.from(
+                                request,
+                                "Skipped: session aborted" + (abortReason != null ? " (" + abortReason + ")" : "")
+                        ));
+                        continue;
+                    }
+
+                    executedCount++;
                     emit(new AgentEvent.ToolExecutionStart(request));
 
-                    ToolDefinition tool = toolsByName.get(request.name());
-                    String resultText;
-                    boolean isError = false;
-
-                    if (tool == null) {
-                        resultText = "Error: Unknown tool \"" + request.name() + "\". Available tools: "
-                                + toolsByName.keySet();
-                        isError = true;
-                    } else {
-                        try {
-                            dev.langchain4j.service.tool.ToolExecutionResult execResult = tool.executor()
-                                    .executeWithContext(
-                                            request,
-                                            dev.langchain4j.invocation.InvocationContext.builder()
-                                                    .chatMemoryId(sessionId)
-                                                    .build()
-                                    );
-                            resultText = execResult.resultText() != null ? execResult.resultText() : "";
-                            isError = execResult.isError();
-                        } catch (Exception err) {
-                            Throwable root = unwrap(err);
-                            resultText = "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
-                            isError = true;
+                    HarnessExtension.ToolCallDecision decision = HarnessExtension.ToolCallDecision.allow();
+                    for (HarnessExtension ext : extensions) {
+                        decision = ext.beforeToolCall(request, ctx);
+                        if (aborted || decision instanceof HarnessExtension.ToolCallDecision.Block) {
+                            break;
                         }
                     }
 
-                    history.add(ToolExecutionResultMessage.from(request, resultText));
-                    emit(new AgentEvent.ToolExecutionEnd(request, resultText, isError));
+                    String resultText;
+                    boolean isError = false;
+
+                    if (aborted) {
+                        resultText = "Aborted: " + (abortReason != null ? abortReason : "aborted by extension");
+                        isError = true;
+                    } else if (decision instanceof HarnessExtension.ToolCallDecision.Block block) {
+                        resultText = "Blocked: " + block.reason();
+                        isError = true;
+                    } else {
+                        ToolDefinition tool = toolsByName.get(request.name());
+                        if (tool == null) {
+                            resultText = "Error: Unknown tool \"" + request.name() + "\". Available tools: "
+                                    + toolsByName.keySet();
+                            isError = true;
+                        } else {
+                            try {
+                                ToolExecutionResult execResult = tool.executor().executeWithContext(
+                                        request,
+                                        InvocationContext.builder().chatMemoryId(sessionId).build()
+                                );
+                                resultText = execResult.resultText() != null ? execResult.resultText() : "";
+                                isError = execResult.isError();
+                            } catch (Exception err) {
+                                Throwable root = unwrap(err);
+                                resultText = "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
+                                isError = true;
+                            }
+                        }
+                    }
+
+                    consecutiveToolErrors = isError ? consecutiveToolErrors + 1 : 0;
+
+                    ToolExecutionResultMessage resultMessage = ToolExecutionResultMessage.from(request, resultText);
+                    if (!aborted) {
+                        for (HarnessExtension ext : extensions) {
+                            ToolExecutionResultMessage updated = ext.afterToolResult(request, resultMessage, ctx);
+                            if (updated != null) {
+                                resultMessage = updated;
+                            }
+                            if (aborted) break;
+                        }
+                    }
+
+                    history.add(resultMessage);
+                    emit(new AgentEvent.ToolExecutionEnd(request, resultMessage.text(), isError));
                 }
 
                 completedIterations++;
-                emit(new AgentEvent.TurnEnd(turnIndex, aiMessage, requests.size()));
+                emit(new AgentEvent.TurnEnd(turnIndex, aiMessage, executedCount));
+                for (HarnessExtension ext : extensions) {
+                    ext.onTurnEnd(completedIterations, List.copyOf(history), ctx);
+                }
             }
         } catch (RuntimeException err) {
-            failed = true;
-            failureReason = err.getMessage() != null ? err.getMessage() : err.toString();
+            threw = true;
+            thrownMessage = err.getMessage() != null ? err.getMessage() : err.toString();
             throw err;
         } finally {
             emit(new AgentEvent.AgentEnd(history.size()));
-            emit(new AgentEvent.AgentSettled(failed, failureReason));
+            emit(new AgentEvent.AgentSettled(
+                    aborted || threw,
+                    aborted ? abortReason : thrownMessage,
+                    aborted ? abortKind : (threw ? HarnessExtension.AbortKind.GUARDRAIL : null)
+            ));
             inFlight.set(false);
         }
     }
@@ -205,6 +315,7 @@ public final class AgentSession implements AutoCloseable {
         private ChatModel model;
         private String systemPrompt = ContextManager.SYSTEM_PROMPT;
         private List<ToolDefinition> tools = List.of();
+        private List<HarnessExtension> extensions = List.of();
 
         public Builder model(ChatModel model) {
             this.model = model;
@@ -218,6 +329,11 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder tools(List<ToolDefinition> tools) {
             this.tools = tools != null ? List.copyOf(tools) : List.of();
+            return this;
+        }
+
+        public Builder extensions(List<HarnessExtension> extensions) {
+            this.extensions = extensions != null ? List.copyOf(extensions) : List.of();
             return this;
         }
 

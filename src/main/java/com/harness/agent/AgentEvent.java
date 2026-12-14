@@ -36,5 +36,6 @@ public sealed interface AgentEvent permits
 
     record AgentEnd(int totalMessages) implements AgentEvent {}
 
-    record AgentSettled(boolean aborted, String abortReason) implements AgentEvent {}
+    record AgentSettled(boolean aborted, String abortReason, HarnessExtension.AbortKind abortKind)
+            implements AgentEvent {}
 }
