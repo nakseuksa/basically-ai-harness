@@ -7,17 +7,23 @@ import org.springframework.ai.chat.memory.MessageWindowChatMemory;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.ai.tool.definition.ToolDefinition;
+import org.springframework.ai.tool.metadata.ToolMetadata;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
 /**
- * v03 Spring AI 2.0 AgentSession（加入显式 ToolCallback 白名单隔离与内置递归工具调用循环）。
+ * v04 Spring AI 2.0 AgentSession（加入安全工具包装器：捕获异常解包根因反馈给模型，支持错误自愈）。
  */
 public final class AgentSession implements AutoCloseable {
+    private static final ObjectMapper JSON = new ObjectMapper();
+
     private final String conversationId = UUID.randomUUID().toString();
     private final String systemPrompt;
     private final ChatMemory chatMemory;
@@ -32,8 +38,10 @@ public final class AgentSession implements AutoCloseable {
         this.systemPrompt = builder.systemPrompt != null ? builder.systemPrompt : ContextManager.SYSTEM_PROMPT;
         this.chatMemory = MessageWindowChatMemory.builder().maxMessages(100).build();
 
-        List<ToolCallback> tools = List.copyOf(builder.tools);
-        this.activeToolNames = tools.stream()
+        List<ToolCallback> wrappedTools = builder.tools.stream()
+                .map(AgentSession::wrapSafeTool)
+                .toList();
+        this.activeToolNames = wrappedTools.stream()
                 .map(cb -> cb.getToolDefinition().name())
                 .toList();
 
@@ -42,8 +50,8 @@ public final class AgentSession implements AutoCloseable {
         if (!systemPrompt.isBlank()) {
             clientBuilder.defaultSystem(systemPrompt);
         }
-        if (!tools.isEmpty()) {
-            clientBuilder.defaultTools(ToolCallbackProvider.from(tools));
+        if (!wrappedTools.isEmpty()) {
+            clientBuilder.defaultTools(ToolCallbackProvider.from(wrappedTools));
         }
         this.chatClient = clientBuilder.build();
     }
@@ -96,6 +104,58 @@ public final class AgentSession implements AutoCloseable {
     public void close() {
         disposed = true;
         chatMemory.clear(conversationId);
+    }
+
+    private static ToolCallback wrapSafeTool(ToolCallback delegate) {
+        return new ToolCallback() {
+            @Override
+            public ToolDefinition getToolDefinition() {
+                return delegate.getToolDefinition();
+            }
+
+            @Override
+            public ToolMetadata getToolMetadata() {
+                return delegate.getToolMetadata();
+            }
+
+            @Override
+            public String call(String toolInput) {
+                return call(toolInput, null);
+            }
+
+            @Override
+            public String call(String toolInput, ToolContext toolContext) {
+                try {
+                    String raw = toolContext != null
+                            ? delegate.call(toolInput, toolContext)
+                            : delegate.call(toolInput);
+                    return unwrapJsonString(raw);
+                } catch (Exception err) {
+                    Throwable root = unwrap(err);
+                    return "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
+                }
+            }
+        };
+    }
+
+    private static String unwrapJsonString(String raw) {
+        if (raw == null) return "";
+        if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+            try {
+                return JSON.readValue(raw, String.class);
+            } catch (Exception ignored) {
+                return raw;
+            }
+        }
+        return raw;
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        return cur;
     }
 
     public static final class Builder {
