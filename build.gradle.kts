@@ -27,6 +27,7 @@ dependencies {
     implementation("dev.langchain4j:langchain4j")
     implementation("dev.langchain4j:langchain4j-open-ai")
 
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.2")
     implementation("io.github.cdimascio:dotenv-java:3.0.2")
     implementation("org.slf4j:slf4j-simple:2.0.16")
 

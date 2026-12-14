@@ -113,12 +113,22 @@ public final class AgentSession implements AutoCloseable {
                     break;
                 }
 
-                // 依次执行模型请求的工具，并将结果以 ToolExecutionResultMessage 回灌进上下文
+                // 依次执行模型请求的每一个工具（支持单轮多个 ToolExecutionRequest，并严格按 id 回传对应结果）
                 for (ToolExecutionRequest request : aiMessage.toolExecutionRequests()) {
                     ToolDefinition tool = toolsByName.get(request.name());
-                    String resultText = (tool == null)
-                            ? "Unknown tool: \"" + request.name() + "\""
-                            : Objects.toString(tool.executor().execute(request, sessionId), "");
+                    String resultText;
+                    if (tool == null) {
+                        resultText = "Error: Unknown tool \"" + request.name() + "\". Available tools: "
+                                + toolsByName.keySet();
+                    } else {
+                        try {
+                            String executed = tool.executor().execute(request, sessionId);
+                            resultText = executed != null ? executed : "";
+                        } catch (Exception err) {
+                            Throwable root = unwrap(err);
+                            resultText = "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
+                        }
+                    }
                     history.add(ToolExecutionResultMessage.from(request, resultText));
                 }
             }
@@ -130,6 +140,14 @@ public final class AgentSession implements AutoCloseable {
     @Override
     public void close() {
         disposed = true;
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        return cur;
     }
 
     public static final class Builder {
