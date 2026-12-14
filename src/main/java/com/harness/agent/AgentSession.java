@@ -7,24 +7,22 @@ import org.springframework.ai.chat.memory.MessageWindowChatMemory;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.ToolCallbackProvider;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * v02 Spring AI 2.0 最简有状态 AgentSession（单会话非线程安全，并发场景请创建独立会话）：
- *  - 使用 `MessageChatMemoryAdvisor` + `MessageWindowChatMemory` 自动维护多轮对话记忆
- *  - 每个会话生成独立 `conversationId` 实现天然状态隔离
- *  - 实现 `AutoCloseable`，关闭时自动清理该会话记忆并阻止后续误用
+ * v03 Spring AI 2.0 AgentSession（加入显式 ToolCallback 白名单隔离与内置递归工具调用循环）。
  */
 public final class AgentSession implements AutoCloseable {
     private final String conversationId = UUID.randomUUID().toString();
     private final String systemPrompt;
     private final ChatMemory chatMemory;
     private final ChatClient chatClient;
-    private final AtomicBoolean inFlight = new AtomicBoolean(false);
+    private final List<String> activeToolNames;
 
     private boolean disposed = false;
     private String lastAssistantText;
@@ -34,10 +32,18 @@ public final class AgentSession implements AutoCloseable {
         this.systemPrompt = builder.systemPrompt != null ? builder.systemPrompt : ContextManager.SYSTEM_PROMPT;
         this.chatMemory = MessageWindowChatMemory.builder().maxMessages(100).build();
 
+        List<ToolCallback> tools = List.copyOf(builder.tools);
+        this.activeToolNames = tools.stream()
+                .map(cb -> cb.getToolDefinition().name())
+                .toList();
+
         ChatClient.Builder clientBuilder = ChatClient.builder(builder.model)
                 .defaultAdvisors(MessageChatMemoryAdvisor.builder(chatMemory).build());
         if (!systemPrompt.isBlank()) {
             clientBuilder.defaultSystem(systemPrompt);
+        }
+        if (!tools.isEmpty()) {
+            clientBuilder.defaultTools(ToolCallbackProvider.from(tools));
         }
         this.chatClient = clientBuilder.build();
     }
@@ -50,6 +56,10 @@ public final class AgentSession implements AutoCloseable {
         return List.copyOf(chatMemory.get(conversationId));
     }
 
+    public List<String> getActiveToolNames() {
+        return activeToolNames;
+    }
+
     public String getSystemPrompt() {
         return systemPrompt;
     }
@@ -57,6 +67,8 @@ public final class AgentSession implements AutoCloseable {
     public String getLastAssistantText() {
         return lastAssistantText;
     }
+
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public void prompt(String userText) {
         if (disposed) {
@@ -89,6 +101,7 @@ public final class AgentSession implements AutoCloseable {
     public static final class Builder {
         private ChatModel model;
         private String systemPrompt = ContextManager.SYSTEM_PROMPT;
+        private List<ToolCallback> tools = List.of();
 
         public Builder model(ChatModel model) {
             this.model = model;
@@ -97,6 +110,11 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder systemPrompt(String systemPrompt) {
             this.systemPrompt = systemPrompt;
+            return this;
+        }
+
+        public Builder tools(List<ToolCallback> tools) {
+            this.tools = tools != null ? List.copyOf(tools) : List.of();
             return this;
         }
 
