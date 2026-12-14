@@ -1,182 +1,119 @@
-# mini-ai-harness
+# basically-ai-harness（LangChain4j 12 阶渐进实战课）
 
-A minimal TypeScript implementation of two kinds of AI harness, built for a talk on **harness engineering** at AI Engineer Europe 2026.
+> **“每当智能体犯错时，你不是让它‘再努力一点’，而是改造环境与底座，让它不可能再犯同样的错。”** —— Mitchell Hashimoto (*Harness Engineering*, 2026)
 
-Read the full write-up, with every step explained: [What Is an Agent Harness?](https://tej.as/blog/what-is-an-agent-harness). Watch the talk: [Harnesses in AI: A Deep Dive](https://www.youtube.com/watch?v=C_GG5g38vLU).
+这是一个面向**初级程序员**、基于 **Java 21 + LangChain4j + Playwright** 的 **AI Harness Engineering（智能体工程底座）** 12 阶渐进实战仓库。
 
----
-
-## What is an AI harness?
-
-An AI harness is the infrastructure that gives an AI model tools and manages input/output behind the scenes, ensuring the model has the tools, context, and environment to do what's asked. It's the scaffolding that wraps around an LLM to make it useful for real-world tasks — not just answering one prompt, but doing actual work in a loop.
-
-The clearest one-liner: **an AI harness is everything except the model weights.**
-
-In practice that means: tool interfaces, context/memory handling, guardrails, verification steps, approval gates, logging, and recovery loops. Anthropic refers to their Claude Agent SDK as a "general-purpose agent harness" that provides built-in context management and tool use so Claude can function as a long-running assistant. OpenAI describes the same idea as orchestration. Anthropic calls the context layer context engineering.
+项目采用 **单分支线性 Commit + 语义化 Tag（`lc4j/v01` ～ `lc4j/v12`）** 组织：每一个阶段标签都是**当前阶段最简、零多余抽象、可秒级全绿运行**的代码快照。你可以随时 `git checkout` 到任意阶段学习，也可以用 `git diff` 逐行看清每一层 Harness 抽象是如何被真实工程痛点“逼”出来的。
 
 ---
 
-## What is harness engineering?
+## 12 阶渐进学习路线图
 
-The term crystallized in February 2026 when Mitchell Hashimoto — co-founder of HashiCorp, creator of Terraform — published a blog post giving the practice a name:
+### 第一篇：地基与工具工程（`v01` – `v04`）
 
-> Whenever an agent makes a mistake, you engineer the environment so it won't make that mistake again.
+| 阶段 Tag | 主题 | 你将掌握的核心能力 | 配套手册与单测 |
+|---|---|---|---|
+| **`lc4j/v01`** | 统一模型接口与 Eval Harness | 多端点 `ModelFactory`（兼容 DeepSeek/通义/Ollama/OpenRouter）、`FauxChatModel` 离线测试替身、幻觉陷阱数据集与并发评测 | [第 01 课](./docs/01-model-and-eval-harness.md) · `Lesson01ModelAndEvalTest` |
+| **`lc4j/v02`** | 最简有状态会话 `AgentSession` | `AutoCloseable` 生命周期管理、多轮对话记忆、`SystemMessage` 控制、多会话状态隔离 | [第 02 课](./docs/02-stateful-agent-session.md) · `Lesson02StatefulSessionTest` |
+| **`lc4j/v03`** | 工具工程（上）：强类型与白名单 | `@Tool`/`@P` 自动推导 JSON Schema、枚举防呆（Pokayoke）、嵌套 `record`/列表参数、Schema 自发现查询、工具白名单隔离 | [第 03 课](./docs/03-typed-tools-and-isolation.md) · `Lesson03TypedToolsAndIsolationTest` |
+| **`lc4j/v04`** | 工具工程（下）：动态工具与自愈 | 运行期动态 JSON Schema 工具注册、**单轮多工具批量调用与 ID 对齐**、异常转可行动诊断消息（`Error + Hint`）触发模型自愈 | [第 04 课](./docs/04-advanced-tool-patterns.md) · `Lesson04AdvancedToolPatternsTest` |
 
-Days later, OpenAI used the same phrase describing how they built an internal beta product: roughly one million lines of code, written entirely by agents, shipped in five months, with no manually written source code. Their key insight:
+### 第二篇：微内核可观测、上下文与护栏（`v05` – `v08`）
 
-> When something failed, the fix was almost never "try harder." Human engineers always stepped in and asked: what capability is missing, and how do we make it both legible and enforceable for the agent?
+| 阶段 Tag | 主题 | 你将掌握的核心能力 | 配套手册与单测 |
+|---|---|---|---|
+| **`lc4j/v05`** | 密封事件流与结构化 `Trace` | Java 21 `sealed interface AgentEvent` 穷尽模式匹配、订阅机制、`AgentLoop` 采集结构化轮次轨迹 | [第 05 课](./docs/05-events-and-tracing.md) · `Lesson05EventsAndTracingTest` |
+| **`lc4j/v06`** | 微内核扩展切面 `HarnessExtension` | 四大生命周期切面：`beforeToolCall` 权限门禁（阻断危险 SQL）、`afterToolResult` 密钥自动脱敏、多扩展组合顺序 | [第 06 课](./docs/06-extensions-lifecycle.md) · `Lesson06ExtensionsLifecycleTest` |
+| **`lc4j/v07`** | 深度上下文工程 | 防孤儿 `ToolResult` 滑动裁剪、超长工具输出头尾保留截断、超阈值历史结构化摘要压缩（Compaction） | [第 07 课](./docs/07-context-engineering.md) · `Lesson07ContextEngineeringTest` |
+| **`lc4j/v08`** | 确定性护栏与提前刹停 | 可组合 `Guardrail`：`maxIterations`、`maxMessages`、连错熔断 `maxConsecutiveToolErrors`、目标达成 `SUCCESS` 提前终止 | [第 08 课](./docs/08-guardrails-and-early-stop.md) · `Lesson08GuardrailsAndEarlyStopTest` |
 
-Harness engineering shifts the engineer's job from writing code to designing environments, specifying intent, and providing structured feedback. The harness is the moat. The model is rented.
+### 第三篇：双环境托管与生产级闭环（`v09` – `v12`）
 
-According to Thoughtworks and OpenAI, a harness has three core components:
-
-1. **Context engineering** — deciding what information to include or exclude at each model call: isolation (keep subtasks separate), reduction (drop stale data to avoid context rot), retrieval (inject fresh docs or search results at the right time).
-2. **Architectural constraints** — enforced not just by the model, but by deterministic linters, structural tests, and guardrails the model cannot bypass.
-3. **Verification and feedback loops** — the harness checks outputs, runs eval steps, and if something is wrong, surfaces it so the agent or the engineer can fix it.
-
----
-
-## The two meanings of "harness" — and why both are in this repo
-
-The word has two distinct usages and conflating them causes real confusion.
-
-| | Eval harness | Agent harness |
-|---|---|---|
-| **Origin** | ML research, 2021 | Agentic engineering, 2026 |
-| **Example** | EleutherAI's LM Evaluation Harness | Claude Agent SDK, this repo |
-| **Purpose** | Measure model quality against known answers | Enable a model to act in the real world |
-| **Input** | Fixed dataset | Open-ended task |
-| **Output** | Scores and pass/fail | Answer + tool call log |
-| **Loop** | One call per test case | Iterates until done or guardrail fires |
-| **Tools** | None | Yes — the whole point |
-| **Guardrails** | Not needed | Essential |
-| **State** | Stateless | Conversation history across turns |
-
-EleutherAI's LM Evaluation Harness (2021) described itself as "a framework for few-shot evaluation of autoregressive language models." That's the older meaning. The agent harness is newer and fundamentally different in purpose.
-
-Both are in this repo so you can see them side by side.
+| 阶段 Tag | 主题 | 你将掌握的核心能力 | 配套手册与单测 |
+|---|---|---|---|
+| **`lc4j/v09`** | 浏览器环境托管与本地 Web 靶场 | `try-with-resources` 托管浏览器生命周期、零外网依赖 `LocalHnServer` 本地靶场、`afterToolResult` 自动登录重定向恢复 | [第 09 课](./docs/09-browser-environment-harness.md) · `Lesson09BrowserEnvironmentHarnessTest` |
+| **`lc4j/v10`** | 语义校验 `Verify` 与诊断反馈重试 | 护栏 vs 语义校验核心洞见（抓捕跳过工具的幻觉）、将上次失败诊断原因注入下一轮重试的 **Feedback-Driven Retry** | [第 10 课](./docs/10-verify-and-feedback-retry.md) · `Lesson10VerifyAndFeedbackRetryTest` |
+| **`lc4j/v11`** | 本地代码沙箱 Coding Harness | 安全工作区 `WorkspaceEnvironment`（拦截 `../` 路径穿越）、`list_files`/`grep_search`/`read_file`/`replace_in_file` 精确补丁与校验自修复 | [第 11 课](./docs/11-coding-workspace-harness.md) · `Lesson11CodingWorkspaceHarnessTest` |
+| **`lc4j/v12`** | 子智能体隔离与轨迹回归评测 | `SubAgentTool` 隔离只读子会话防主上下文污染、`AgentEvalRunner` 端到端批量回归评测通过率与步数预算 | [第 12 课](./docs/12-subagents-and-eval-driven-iteration.md) · `Lesson12SubAgentAndHarnessEvalTest` |
 
 ---
 
-## What's in this repo
+## 高效学习工作流（如何配合 Git Tag 使用）
 
-```
-eval/        ← the eval harness (older meaning)
-agent/       ← the agent harness (newer meaning)
-```
-
-### `eval/` — test a model against known answers
-
-```
-dataset → model → scorer → pass/fail → summary
-```
-
-| File | Part | What it does |
-|---|---|---|
-| `1-dataset.ts` | Dataset | Fixed test cases with known expected outputs. Designed to trigger common hallucinations — the "obvious" answer is usually wrong. |
-| `2-model.ts` | Model | Calls any OpenRouter model with a prompt, returns a string. |
-| `3-scorers.ts` | Scorers | `exactMatch`, `contains`, `keywords` — normalizes number words ("Three" → "3") before comparing. |
-| `4-runner.ts` | Runner | Loops over cases, scores each, tracks whether the model fell for the trap answer. |
-| `5-index.ts` | Output | Runs multiple models against the same dataset, prints side-by-side comparison. |
+### 1. 零依赖离线运行（无需 API Key、无需外网）
 
 ```sh
-npm run eval
+# 运行当前阶段的全部离线教程测试（JDK 21+，内置 Gradle Wrapper）
+./gradlew test
+
+# 只运行某一课测试
+./gradlew test --tests "com.harness.Lesson01ModelAndEvalTest"
 ```
 
-### `agent/` — give a model a task and an environment
-
-```
-task → [tools + context + guardrails + loop + verify] → result
-```
-
-| File | Part | What it does |
-|---|---|---|
-| `1-tools.ts` | Tool registry | `createTools(session)` — tools are bound to the environment the harness provides, not a global they reach into. |
-| `2-model.ts` | Model client | OpenRouter via the OpenAI SDK. Swap models by changing one string. |
-| `3-context.ts` | Context / state | Builds initial context, trims old messages to prevent context rot. |
-| `4-guardrails.ts` | Guardrails | Composable safety checks (max iterations, max messages) that run before every loop iteration. |
-| `5-loop.ts` | Agent loop | Call model → use tools → feed result back → repeat. Stops when model answers or guardrail fires. |
-| `6-harness.ts` | The harness | Owns the full lifecycle: opens environment, creates tools, runs loop, verifies answer, closes environment. |
-| `browser.ts` | Environment | A `BrowserSession` — one isolated browser page per harness run, managed entirely by the harness. |
+### 2. 按阶段“穿越”并对比架构演进 Diff
 
 ```sh
-npm run agent
+# 查看全部 12 个阶段标签
+git tag -l "lc4j/*"
+
+# 切到第 1 课：此时代码库里只有最简模型调用与 Eval Harness，零干扰！
+git checkout lc4j/v01
+./gradlew test
+
+# 切到第 3 课，查看从“纯对话会话”演进到“强类型工具循环”究竟改了哪些代码
+git checkout lc4j/v03
+git diff lc4j/v02 lc4j/v03 -- src/main/
+
+# 学完回到最新完整版
+git checkout langChain4j
 ```
 
----
+> **动手练习技巧**：如果你想在 `lc4j/v03` 上做课后扩展题，建议先拉一个本地练习分支：`git switch -c my-practice-v03 lc4j/v03`，改完随时可以 `git checkout` 切回主线。
 
-## How the agent demo works
+### 3. 连接真实大模型运行实战程序（可选）
 
-The task requires live data from the web:
-
-> "Go to https://news.ycombinator.com and tell me the exact title and current point score of the #1 story right now."
-
-The demo runs this against two models sequentially. Each gets its own browser session, opened and closed by the harness.
-
-**A model with good tool use** (e.g. `gpt-4o-mini`):
-```
-[iter 1] called 2 tool(s)  [ctx: 2 msgs]
-           → browser_navigate({"url":"https://news.ycombinator.com"})
-           → browser_get_text({})
-             ...Hacker News | #1: "Some Title" | 847 points...
-[iter 2] answered  [ctx: 6 msgs]
-
-Answer:  The #1 story is "Some Title" with 847 points.
-Verify:  ✓ PASS — Answer contains a point score
-```
-
-**A model that skips tools** (e.g. `stepfun/step-3.5-flash:free`):
-```
-[iter 1] answered  [ctx: 2 msgs]
-
-Answer:  The top story on Hacker News is "Some Made-Up Title" with 312 points.
-Verify:  ✗ FAIL — No point score found in answer
-```
-
-The contrast makes three things visible at once:
-
-- **Tools**: one model opens a real browser, the other hallucinates
-- **Context**: message count grows with each tool call — you can watch it
-- **Verify**: both models stopped without hitting a guardrail. The harness looked successful either way. Only the verify step caught the semantic failure.
-
-That last point is the key insight: **guardrails catch structural failures. Verify catches wrong answers. You need both.**
-
----
-
-## The harness owns the environment
-
-The architectural decision that makes this a real harness rather than just a loop with tools:
-
-```
-runHarness()
-  ├── session = new BrowserSession()   ← harness opens the environment
-  ├── tools   = createTools(session)   ← tools are bound to this session
-  ├── messages = createContext(task)   ← fresh context for this task
-  ├── result  = await runLoop(...)     ← loop runs inside the environment
-  └── session.close()                  ← always, even on error
-```
-
-Tools don't manage the browser. They don't know about the browser lifecycle. The harness opens it, the harness closes it, and the process exits cleanly. That's what "managing input/output behind the scenes" means in practice.
-
----
-
-## Setup
+复制 `.env.example` 为 `.env`，填入任意 OpenAI 协议兼容的密钥（DeepSeek / 通义千问 / 硅基流动 / OpenRouter）或本地 Ollama 地址：
 
 ```sh
 cp .env.example .env
-# add your OPENROUTER_API_KEY
-npm install
-npx playwright install chromium
-npm run eval    # or
-npm run agent
-```
 
-Get an OpenRouter key at [openrouter.ai](https://openrouter.ai).
+# 运行多模型幻觉评测（v01 起可用）
+./gradlew runEval
+
+# 安装 Chromium 并运行本地靶场浏览器 Agent（v09 起可用，默认免外网免账号）
+./gradlew installPlaywright
+./gradlew runAgent
+
+# 运行本地代码沙箱 Coding Agent 自动修复 Bug（v11 起可用）
+./gradlew runCodingAgent
+```
 
 ---
 
-## Sources
+## 同构多技术栈分支对照
 
-- Mitchell Hashimoto, [My AI Adoption Journey](https://mitchellh.com/writing/my-ai-adoption-journey) (February 2026) — coined "harness engineering" in its current agentic meaning
-- Anthropic, [Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) — context engineering as a core harness component
-- EleutherAI, [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) — the older eval harness meaning (2021)
+本仓库同时提供 3 套完全同步的 12 阶演进分支（外加保留原始极简基线 `0`），学完 Java LangChain4j 后可直接横向对比 Spring AI 2.0 与 TypeScript Pi SDK 的原生实现：
+
+| 分支 | 技术栈 | 阶段标签范围 | 核心扩展范式 |
+|---|---|---|---|
+| `langChain4j`（默认） | Java 21 + LangChain4j + Playwright + Gradle | `lc4j/v01` ～ `lc4j/v12` | 白盒 `AgentSession` + `HarnessExtension` |
+| `spring-ai` | Java 21 + Spring AI 2.0 + Playwright + Gradle | `spring-ai/v01` ～ `spring-ai/v12` | `ChatClient` + `CallAdvisor` + `ToolInterceptor` |
+| `pi-sdk` | TypeScript + Pi SDK + Playwright | `pi-sdk/v01` ～ `pi-sdk/v12` | `createAgentSession` + `ExtensionFactory` |
+| `0` | 原始极简 TypeScript 基线 | — | 演讲原始最小原型 |
+
+---
+
+## 常见问题与维护说明
+
+- **依赖下载限流**：`build.gradle.kts` 已内置 Google Maven Central 镜像作为主备源；若国内网络仍较慢，可在 `~/.gradle/init.d/` 添加阿里云 Maven 镜像。
+- **真实浏览器端到端测试（v12）**：默认 `./gradlew test` 跳过真实浏览器以保证秒级离线运行；如需对本地靶场 `LocalHnServer` 运行真实 Headless Chromium/Chrome 联调测试，执行 `./gradlew e2eTest`。
+- **已有旧本地克隆的同步方式**：本仓库三个课程分支已按 12 阶段线性重整历史；若你此前已克隆过旧分支导致 `git pull` 分叉，请执行：
+  ```sh
+  git fetch --all --tags --force
+  git reset --hard origin/langChain4j
+  ```
+
+## License
+
+[MIT](./LICENSE)
