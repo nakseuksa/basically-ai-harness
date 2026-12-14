@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * v06 Spring AI 2.0 AgentSession（加入 ToolInterceptor 工具装饰器链与自定义 CallAdvisor 扩展）。
+ * v08 Spring AI 2.0 完整微内核 AgentSession（记忆 + 护栏短路 + 上下文治理 + 轨迹观测 + 工具拦截）。
  */
 public final class AgentSession implements AutoCloseable {
     public static final int TRACE_ADVISOR_ORDER = ToolCallingAdvisor.DEFAULT_ORDER + 300;
@@ -37,11 +37,18 @@ public final class AgentSession implements AutoCloseable {
     private final ChatMemory chatMemory;
     private final ChatClient chatClient;
     private final List<String> activeToolNames;
+
     private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<>();
+    private final AtomicInteger completedIterations = new AtomicInteger(0);
     private final AtomicInteger consecutiveToolErrors = new AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private boolean disposed = false;
+    private boolean aborted = false;
+    private String abortReason;
+    private Guardrail.AbortKind abortKind;
     private String lastAssistantText;
+
     private int pendingTurnIndex = 0;
     private AssistantMessage pendingAssistantMessage = null;
     private int pendingToolCount = 0;
@@ -49,7 +56,29 @@ public final class AgentSession implements AutoCloseable {
     private AgentSession(Builder builder) {
         Objects.requireNonNull(builder.model, "model must not be null");
         this.systemPrompt = builder.systemPrompt != null ? builder.systemPrompt : ContextManager.SYSTEM_PROMPT;
-        this.chatMemory = MessageWindowChatMemory.builder().maxMessages(100).build();
+        ChatMemory rawMemory = MessageWindowChatMemory.builder().maxMessages(100).build();
+        // AUD-008：过滤护栏短路返回的合成 AssistantMessage，防止其污染长期对话记忆
+        this.chatMemory = new ChatMemory() {
+            @Override
+            public void add(String convId, List<Message> messages) {
+                List<Message> filtered = messages.stream()
+                        .filter(m -> !Boolean.TRUE.equals(m.getMetadata().get(Guardrail.SYNTHETIC_GUARDRAIL_KEY)))
+                        .toList();
+                if (!filtered.isEmpty()) {
+                    rawMemory.add(convId, filtered);
+                }
+            }
+
+            @Override
+            public List<Message> get(String convId) {
+                return rawMemory.get(convId);
+            }
+
+            @Override
+            public void clear(String convId) {
+                rawMemory.clear(convId);
+            }
+        };
 
         List<ToolInterceptor> interceptors = List.copyOf(builder.toolInterceptors);
         List<ToolCallback> wrappedTools = builder.tools.stream()
@@ -70,6 +99,19 @@ public final class AgentSession implements AutoCloseable {
 
         List<Advisor> advisors = new ArrayList<>();
         advisors.add(MessageChatMemoryAdvisor.builder(chatMemory).build());
+        if (builder.guardrail != null) {
+            advisors.add(Guardrail.asAdvisor(
+                    builder.guardrail,
+                    completedIterations,
+                    consecutiveToolErrors,
+                    (reason, kind) -> {
+                        flushPendingTurn();
+                        this.aborted = true;
+                        this.abortReason = reason;
+                        this.abortKind = kind;
+                    }
+            ));
+        }
         if (builder.maxContextMessages > 0) {
             advisors.add(ContextManager.trimAdvisor(builder.maxContextMessages, builder.onContextTrim));
         }
@@ -108,11 +150,21 @@ public final class AgentSession implements AutoCloseable {
         return systemPrompt;
     }
 
+    public boolean isAborted() {
+        return aborted;
+    }
+
+    public String getAbortReason() {
+        return abortReason;
+    }
+
+    public Guardrail.AbortKind getAbortKind() {
+        return abortKind;
+    }
+
     public String getLastAssistantText() {
         return lastAssistantText;
     }
-
-    private final java.util.concurrent.atomic.AtomicBoolean inFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public void prompt(String userText) {
         if (disposed) {
@@ -121,15 +173,17 @@ public final class AgentSession implements AutoCloseable {
         if (!inFlight.compareAndSet(false, true)) {
             throw new IllegalStateException("AgentSession is not thread-safe and does not support concurrent prompt() calls.");
         }
+        this.aborted = false;
+        this.abortReason = null;
+        this.abortKind = null;
         this.lastAssistantText = null;
+        this.completedIterations.set(0);
         this.consecutiveToolErrors.set(0);
         this.pendingTurnIndex = 0;
         this.pendingAssistantMessage = null;
         this.pendingToolCount = 0;
 
         emit(new AgentEvent.AgentStart());
-        boolean failed = false;
-        String failureReason = null;
         try {
             ChatResponse response = chatClient.prompt()
                     .user(userText)
@@ -137,16 +191,12 @@ public final class AgentSession implements AutoCloseable {
                     .call()
                     .chatResponse();
             flushPendingTurn();
-            if (response != null && response.getResult() != null && response.getResult().getOutput() != null) {
+            if (!aborted && response != null && response.getResult() != null && response.getResult().getOutput() != null) {
                 this.lastAssistantText = response.getResult().getOutput().getText();
             }
-        } catch (RuntimeException err) {
-            failed = true;
-            failureReason = err.getMessage() != null ? err.getMessage() : err.toString();
-            throw err;
         } finally {
             emit(new AgentEvent.AgentEnd());
-            emit(new AgentEvent.AgentSettled(failed, failureReason));
+            emit(new AgentEvent.AgentSettled(aborted, abortReason, abortKind));
             inFlight.set(false);
         }
     }
@@ -225,6 +275,7 @@ public final class AgentSession implements AutoCloseable {
         private List<ToolCallback> tools = List.of();
         private List<ToolInterceptor> toolInterceptors = List.of();
         private List<Advisor> advisors = List.of();
+        private Guardrail guardrail;
         private int maxContextMessages = 0;
         private Runnable onContextTrim;
 
@@ -250,6 +301,11 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder advisors(List<Advisor> advisors) {
             this.advisors = advisors != null ? List.copyOf(advisors) : List.of();
+            return this;
+        }
+
+        public Builder guardrail(Guardrail guardrail) {
+            this.guardrail = guardrail;
             return this;
         }
 

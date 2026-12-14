@@ -30,5 +30,6 @@ public sealed interface AgentEvent permits
 
     record AgentEnd() implements AgentEvent {}
 
-    record AgentSettled(boolean aborted, String abortReason) implements AgentEvent {}
+    record AgentSettled(boolean aborted, String abortReason, Guardrail.AbortKind abortKind)
+            implements AgentEvent {}
 }
