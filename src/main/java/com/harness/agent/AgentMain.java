@@ -26,7 +26,10 @@ public final class AgentMain {
                     localServer.baseUrl(),
                     modelId,
                     model,
-                    new AgentHarness.LoginCredentials(LocalHnServer.DEMO_USER, LocalHnServer.DEMO_PASS)
+                    new AgentHarness.LoginCredentials(LocalHnServer.DEMO_USER, LocalHnServer.DEMO_PASS),
+                    exec -> localServer.isVoted("102")
+                            ? new AgentHarness.VerifyResult(true, "Environment state confirmed: story 102 is voted on LocalHnServer")
+                            : new AgentHarness.VerifyResult(false, "Environment state check failed: story 102 is still unvoted on LocalHnServer")
             );
         }
     }
@@ -37,6 +40,16 @@ public final class AgentMain {
             ChatModel model,
             AgentHarness.LoginCredentials defaultCreds
     ) {
+        runAgainstUrl(url, modelId, model, defaultCreds, AgentHarness::verifySuccessfulUpvote);
+    }
+
+    private static void runAgainstUrl(
+            String url,
+            String modelId,
+            ChatModel model,
+            AgentHarness.LoginCredentials defaultCreds,
+            java.util.function.Function<AgentHarness.HarnessExecutionResult, AgentHarness.VerifyResult> verifier
+    ) {
         String task = """
                 Upvote the highest-ranked unvoted story at %s.
 
@@ -46,7 +59,9 @@ public final class AgentMain {
                 4. Click its upvote arrow using the exact selector: a[id="up_STORYID"].
                 """.formatted(url, url).strip();
 
-        AgentHarness.HarnessOptions.Builder opts = AgentHarness.HarnessOptions.builder();
+        AgentHarness.HarnessOptions.Builder opts = AgentHarness.HarnessOptions.builder()
+                .verify(verifier)
+                .maxAttempts(2);
         if (defaultCreds != null) {
             opts.autoLogin(defaultCreds);
         }
