@@ -4,6 +4,7 @@
   "scripts": {
     "eval": "tsx eval/5-index.ts",
     "agent": "tsx agent/7-index.ts",
+    "coding": "tsx coding/main.ts",
     "test": "tsx --test tests/[0-9]*.test.ts",
     "test:e2e": "tsx --test tests/e2e-*.test.ts"
   },
