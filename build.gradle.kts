@@ -20,6 +20,7 @@ repositories {
 }
 
 val springAiVersion = "2.0.2"
+val playwrightVersion = "1.50.0"
 val junitVersion = "5.11.4"
 
 dependencies {
@@ -27,6 +28,7 @@ dependencies {
     implementation("org.springframework.ai:spring-ai-client-chat")
     implementation("org.springframework.ai:spring-ai-openai")
 
+    implementation("com.microsoft.playwright:playwright:$playwrightVersion")
     implementation("io.github.cdimascio:dotenv-java:3.0.2")
     implementation("org.slf4j:slf4j-simple:2.0.16")
 
@@ -41,10 +43,26 @@ tasks.withType<JavaCompile> {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform {
+        excludeTags("e2e")
+    }
     testLogging {
         events("passed", "skipped", "failed")
         showStandardStreams = false
+    }
+}
+
+tasks.register<Test>("e2eTest") {
+    group = "verification"
+    description = "Run real Playwright headless browser E2E tests against built-in LocalHnServer"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("e2e")
+    }
+    testLogging {
+        events("passed", "skipped", "failed")
+        showStandardStreams = true
     }
 }
 
@@ -53,4 +71,19 @@ tasks.register<JavaExec>("runEval") {
     description = "Run the Eval Harness against configured LLM endpoints using Spring AI 2.0"
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("com.harness.eval.EvalMain")
+}
+
+tasks.register<JavaExec>("runAgent") {
+    group = "harness"
+    description = "Run the Browser Agent Harness (defaults to built-in LocalHnServer)"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.harness.agent.AgentMain")
+}
+
+tasks.register<JavaExec>("installPlaywright") {
+    group = "harness"
+    description = "Install Playwright Chromium browser binary"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.microsoft.playwright.CLI")
+    args("install", "chromium")
 }
