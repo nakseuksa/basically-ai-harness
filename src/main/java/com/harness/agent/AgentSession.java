@@ -18,12 +18,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
- * v03 有状态 AgentSession（加入工具白名单与核心 ReAct 工具循环；单会话非线程安全）：
- *  - 显式传入 tools(...)，只向模型暴露白名单内的 ToolSpecification
- *  - while 循环：发请求 -> 若模型要求调工具 -> 执行并回传 ToolExecutionResultMessage -> 再次请求模型
+ * v05 有状态 AgentSession（加入可观测事件流 subscribe / emit；单会话非线程安全）：
+ *  - 在循环每个关键节点发出强类型 AgentEvent，彻底打破工具循环“黑盒”
+ *  - 通过 try/finally 保证模型异常时也完整发出 AgentEnd / AgentSettled
+ *  - close() 时自动清理所有监听器，防止内存泄漏
  */
 public final class AgentSession implements AutoCloseable {
     private final String sessionId = UUID.randomUUID().toString();
@@ -32,9 +35,12 @@ public final class AgentSession implements AutoCloseable {
     private final Map<String, ToolDefinition> toolsByName;
     private final List<ToolSpecification> toolSpecifications;
     private final List<ChatMessage> history = new ArrayList<>();
+    private final List<Consumer<AgentEvent>> listeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean inFlight = new AtomicBoolean(false);
+
     private int promptStartIndex = 0;
     private boolean disposed = false;
+    private int completedIterations = 0;
 
     private AgentSession(Builder builder) {
         this.model = Objects.requireNonNull(builder.model, "model must not be null");
@@ -54,6 +60,11 @@ public final class AgentSession implements AutoCloseable {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    public Runnable subscribe(Consumer<AgentEvent> listener) {
+        listeners.add(listener);
+        return () -> listeners.remove(listener);
     }
 
     public List<ChatMessage> messages() {
@@ -77,9 +88,6 @@ public final class AgentSession implements AutoCloseable {
         return null;
     }
 
-    /**
-     * 发送用户消息并驱动工具调用闭环，直到模型不再请求工具而直接输出最终回答。
-     */
     public void prompt(String userText) {
         if (disposed) {
             throw new IllegalStateException("AgentSession has already been closed.");
@@ -88,16 +96,25 @@ public final class AgentSession implements AutoCloseable {
             throw new IllegalStateException("AgentSession is not thread-safe and does not support concurrent prompt() calls.");
         }
 
-        try {
-            this.promptStartIndex = history.size();
-            history.add(UserMessage.from(userText));
+        this.completedIterations = 0;
+        this.promptStartIndex = history.size();
+        history.add(UserMessage.from(userText));
 
+        emit(new AgentEvent.AgentStart());
+        boolean failed = false;
+        String failureReason = null;
+
+        try {
             while (true) {
-                List<ChatMessage> wireMessages = new ArrayList<>(history.size() + 1);
+                List<ChatMessage> contextMessages = List.copyOf(history);
+                int turnIndex = completedIterations + 1;
+                emit(new AgentEvent.TurnStart(turnIndex, contextMessages.size()));
+
+                List<ChatMessage> wireMessages = new ArrayList<>(contextMessages.size() + 1);
                 if (!systemPrompt.isBlank()) {
                     wireMessages.add(SystemMessage.from(systemPrompt));
                 }
-                wireMessages.addAll(history);
+                wireMessages.addAll(contextMessages);
 
                 ChatRequest.Builder requestBuilder = ChatRequest.builder().messages(wireMessages);
                 if (!toolSpecifications.isEmpty()) {
@@ -108,31 +125,58 @@ public final class AgentSession implements AutoCloseable {
                 AiMessage aiMessage = response.aiMessage();
                 history.add(aiMessage);
 
-                // 模型没有发出工具调用请求 -> 说明已得出最终回答，跳出循环
+                emit(new AgentEvent.AssistantResponse(aiMessage, response.finishReason()));
+
                 if (!aiMessage.hasToolExecutionRequests()) {
+                    completedIterations++;
+                    emit(new AgentEvent.TurnEnd(turnIndex, aiMessage, 0));
                     break;
                 }
 
-                // 依次执行模型请求的每一个工具（支持单轮多个 ToolExecutionRequest，并严格按 id 回传对应结果）
-                for (ToolExecutionRequest request : aiMessage.toolExecutionRequests()) {
+                List<ToolExecutionRequest> requests = aiMessage.toolExecutionRequests();
+                for (ToolExecutionRequest request : requests) {
+                    emit(new AgentEvent.ToolExecutionStart(request));
+
                     ToolDefinition tool = toolsByName.get(request.name());
                     String resultText;
+                    boolean isError = false;
+
                     if (tool == null) {
                         resultText = "Error: Unknown tool \"" + request.name() + "\". Available tools: "
                                 + toolsByName.keySet();
+                        isError = true;
                     } else {
                         try {
-                            String executed = tool.executor().execute(request, sessionId);
-                            resultText = executed != null ? executed : "";
+                            dev.langchain4j.service.tool.ToolExecutionResult execResult = tool.executor()
+                                    .executeWithContext(
+                                            request,
+                                            dev.langchain4j.invocation.InvocationContext.builder()
+                                                    .chatMemoryId(sessionId)
+                                                    .build()
+                                    );
+                            resultText = execResult.resultText() != null ? execResult.resultText() : "";
+                            isError = execResult.isError();
                         } catch (Exception err) {
                             Throwable root = unwrap(err);
                             resultText = "Error: " + (root.getMessage() != null ? root.getMessage() : root.toString());
+                            isError = true;
                         }
                     }
+
                     history.add(ToolExecutionResultMessage.from(request, resultText));
+                    emit(new AgentEvent.ToolExecutionEnd(request, resultText, isError));
                 }
+
+                completedIterations++;
+                emit(new AgentEvent.TurnEnd(turnIndex, aiMessage, requests.size()));
             }
+        } catch (RuntimeException err) {
+            failed = true;
+            failureReason = err.getMessage() != null ? err.getMessage() : err.toString();
+            throw err;
         } finally {
+            emit(new AgentEvent.AgentEnd(history.size()));
+            emit(new AgentEvent.AgentSettled(failed, failureReason));
             inFlight.set(false);
         }
     }
@@ -140,6 +184,13 @@ public final class AgentSession implements AutoCloseable {
     @Override
     public void close() {
         disposed = true;
+        listeners.clear();
+    }
+
+    private void emit(AgentEvent event) {
+        for (Consumer<AgentEvent> listener : listeners) {
+            listener.accept(event);
+        }
     }
 
     private static Throwable unwrap(Throwable t) {
