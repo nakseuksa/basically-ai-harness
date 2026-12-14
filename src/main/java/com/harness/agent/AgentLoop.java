@@ -6,9 +6,10 @@ import org.springframework.ai.tool.ToolCallback;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * v06 Spring AI 2.0 AgentLoop（支持注入 ToolInterceptor 与自定义 Advisor 链）。
+ * v07 Spring AI 2.0 AgentLoop（内置 ContextManager 窗口裁剪与超大工具输出截断）。
  */
 public final class AgentLoop {
 
@@ -26,7 +27,8 @@ public final class AgentLoop {
             int index,
             String outcome,
             List<ToolEvent> toolEvents,
-            int contextSize
+            int contextSize,
+            boolean contextTrimmed
     ) {}
 
     public record LoopResult(
@@ -38,6 +40,8 @@ public final class AgentLoop {
 
     public record LoopOptions(
             String systemPrompt,
+            int maxContextMessages,
+            int maxToolOutputChars,
             List<ToolInterceptor> toolInterceptors,
             List<Advisor> advisors
     ) {
@@ -51,11 +55,23 @@ public final class AgentLoop {
 
         public static final class Builder {
             private String systemPrompt = ContextManager.SYSTEM_PROMPT;
+            private int maxContextMessages = ContextManager.MAX_CONTEXT_MESSAGES;
+            private int maxToolOutputChars = ContextManager.DEFAULT_MAX_TOOL_OUTPUT_CHARS;
             private List<ToolInterceptor> toolInterceptors = List.of();
             private List<Advisor> advisors = List.of();
 
             public Builder systemPrompt(String systemPrompt) {
                 this.systemPrompt = systemPrompt;
+                return this;
+            }
+
+            public Builder maxContextMessages(int maxContextMessages) {
+                this.maxContextMessages = maxContextMessages;
+                return this;
+            }
+
+            public Builder maxToolOutputChars(int maxToolOutputChars) {
+                this.maxToolOutputChars = maxToolOutputChars;
                 return this;
             }
 
@@ -70,7 +86,7 @@ public final class AgentLoop {
             }
 
             public LoopOptions build() {
-                return new LoopOptions(systemPrompt, toolInterceptors, advisors);
+                return new LoopOptions(systemPrompt, maxContextMessages, maxToolOutputChars, toolInterceptors, advisors);
             }
         }
     }
@@ -90,13 +106,21 @@ public final class AgentLoop {
         List<LoopIteration> trace = new ArrayList<>();
         List<ToolEvent> currentToolEvents = new ArrayList<>();
         int[] turnContextSize = {0};
+        AtomicBoolean turnTrimmed = new AtomicBoolean(false);
+
+        List<ToolInterceptor> interceptors = new ArrayList<>();
+        if (options.toolInterceptors() != null) {
+            interceptors.addAll(options.toolInterceptors());
+        }
+        interceptors.add(ContextManager.truncateToolOutputInterceptor(options.maxToolOutputChars()));
 
         try (AgentSession session = AgentSession.builder()
                 .model(model)
                 .systemPrompt(options.systemPrompt())
                 .tools(tools)
-                .toolInterceptors(options.toolInterceptors())
+                .toolInterceptors(interceptors)
                 .advisors(options.advisors())
+                .maxContextMessages(options.maxContextMessages(), () -> turnTrimmed.set(true))
                 .build()) {
 
             Runnable unsub = session.subscribe(event -> {
@@ -115,7 +139,8 @@ public final class AgentLoop {
                             trace.size() + 1,
                             currentToolEvents.isEmpty() ? "answer" : "tool_calls",
                             List.copyOf(currentToolEvents),
-                            turnContextSize[0]
+                            turnContextSize[0],
+                            turnTrimmed.getAndSet(false)
                     ));
                     case AgentEvent.AgentStart ignored -> {}
                     case AgentEvent.AssistantResponse ignored -> {}

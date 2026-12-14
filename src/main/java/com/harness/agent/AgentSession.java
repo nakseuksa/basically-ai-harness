@@ -70,6 +70,9 @@ public final class AgentSession implements AutoCloseable {
 
         List<Advisor> advisors = new ArrayList<>();
         advisors.add(MessageChatMemoryAdvisor.builder(chatMemory).build());
+        if (builder.maxContextMessages > 0) {
+            advisors.add(ContextManager.trimAdvisor(builder.maxContextMessages, builder.onContextTrim));
+        }
         advisors.add(createTraceAdvisor());
         advisors.addAll(builder.advisors);
 
@@ -222,6 +225,8 @@ public final class AgentSession implements AutoCloseable {
         private List<ToolCallback> tools = List.of();
         private List<ToolInterceptor> toolInterceptors = List.of();
         private List<Advisor> advisors = List.of();
+        private int maxContextMessages = 0;
+        private Runnable onContextTrim;
 
         public Builder model(ChatModel model) {
             this.model = model;
@@ -245,6 +250,12 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder advisors(List<Advisor> advisors) {
             this.advisors = advisors != null ? List.copyOf(advisors) : List.of();
+            return this;
+        }
+
+        public Builder maxContextMessages(int maxContextMessages, Runnable onTrim) {
+            this.maxContextMessages = maxContextMessages;
+            this.onContextTrim = onTrim;
             return this;
         }
 
