@@ -1,27 +1,36 @@
 package com.harness.agent;
 
+import dev.langchain4j.agent.tool.ToolExecutionRequest;
+import dev.langchain4j.agent.tool.ToolSpecification;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.SystemMessage;
+import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * v02 最简有状态 AgentSession（单会话非线程安全，并发场景请为每个请求创建独立会话）：
- *  - 维护单个会话专属的多轮对话历史（history），天然隔离不同用户/任务
- *  - 每次调用模型前自动在最前面拼接 SystemMessage，不污染历史记录
- *  - 实现 AutoCloseable，配合 try-with-resources 确保关闭后不可再被误用
+ * v03 有状态 AgentSession（加入工具白名单与核心 ReAct 工具循环；单会话非线程安全）：
+ *  - 显式传入 tools(...)，只向模型暴露白名单内的 ToolSpecification
+ *  - while 循环：发请求 -> 若模型要求调工具 -> 执行并回传 ToolExecutionResultMessage -> 再次请求模型
  */
 public final class AgentSession implements AutoCloseable {
+    private final String sessionId = UUID.randomUUID().toString();
     private final ChatModel model;
     private final String systemPrompt;
+    private final Map<String, ToolDefinition> toolsByName;
+    private final List<ToolSpecification> toolSpecifications;
     private final List<ChatMessage> history = new ArrayList<>();
     private final AtomicBoolean inFlight = new AtomicBoolean(false);
     private int promptStartIndex = 0;
@@ -30,6 +39,17 @@ public final class AgentSession implements AutoCloseable {
     private AgentSession(Builder builder) {
         this.model = Objects.requireNonNull(builder.model, "model must not be null");
         this.systemPrompt = builder.systemPrompt != null ? builder.systemPrompt : ContextManager.SYSTEM_PROMPT;
+
+        Map<String, ToolDefinition> map = new LinkedHashMap<>();
+        List<ToolSpecification> specs = new ArrayList<>();
+        for (ToolDefinition tool : builder.tools) {
+            if (map.put(tool.name(), tool) != null) {
+                throw new IllegalArgumentException("Duplicate tool name registered in AgentSession: \"" + tool.name() + "\"");
+            }
+            specs.add(tool.specification());
+        }
+        this.toolsByName = Collections.unmodifiableMap(map);
+        this.toolSpecifications = List.copyOf(specs);
     }
 
     public static Builder builder() {
@@ -38,6 +58,10 @@ public final class AgentSession implements AutoCloseable {
 
     public List<ChatMessage> messages() {
         return List.copyOf(history);
+    }
+
+    public List<String> getActiveToolNames() {
+        return List.copyOf(toolsByName.keySet());
     }
 
     public String getSystemPrompt() {
@@ -54,7 +78,7 @@ public final class AgentSession implements AutoCloseable {
     }
 
     /**
-     * 向会话发送一条用户消息：追加历史 -> 组装 SystemMessage + 历史 -> 调用模型 -> 记录回复。
+     * 发送用户消息并驱动工具调用闭环，直到模型不再请求工具而直接输出最终回答。
      */
     public void prompt(String userText) {
         if (disposed) {
@@ -68,14 +92,36 @@ public final class AgentSession implements AutoCloseable {
             this.promptStartIndex = history.size();
             history.add(UserMessage.from(userText));
 
-            List<ChatMessage> wireMessages = new ArrayList<>(history.size() + 1);
-            if (!systemPrompt.isBlank()) {
-                wireMessages.add(SystemMessage.from(systemPrompt));
-            }
-            wireMessages.addAll(history);
+            while (true) {
+                List<ChatMessage> wireMessages = new ArrayList<>(history.size() + 1);
+                if (!systemPrompt.isBlank()) {
+                    wireMessages.add(SystemMessage.from(systemPrompt));
+                }
+                wireMessages.addAll(history);
 
-            ChatResponse response = model.chat(ChatRequest.builder().messages(wireMessages).build());
-            history.add(response.aiMessage());
+                ChatRequest.Builder requestBuilder = ChatRequest.builder().messages(wireMessages);
+                if (!toolSpecifications.isEmpty()) {
+                    requestBuilder.toolSpecifications(toolSpecifications);
+                }
+
+                ChatResponse response = model.chat(requestBuilder.build());
+                AiMessage aiMessage = response.aiMessage();
+                history.add(aiMessage);
+
+                // 模型没有发出工具调用请求 -> 说明已得出最终回答，跳出循环
+                if (!aiMessage.hasToolExecutionRequests()) {
+                    break;
+                }
+
+                // 依次执行模型请求的工具，并将结果以 ToolExecutionResultMessage 回灌进上下文
+                for (ToolExecutionRequest request : aiMessage.toolExecutionRequests()) {
+                    ToolDefinition tool = toolsByName.get(request.name());
+                    String resultText = (tool == null)
+                            ? "Unknown tool: \"" + request.name() + "\""
+                            : Objects.toString(tool.executor().execute(request, sessionId), "");
+                    history.add(ToolExecutionResultMessage.from(request, resultText));
+                }
+            }
         } finally {
             inFlight.set(false);
         }
@@ -89,6 +135,7 @@ public final class AgentSession implements AutoCloseable {
     public static final class Builder {
         private ChatModel model;
         private String systemPrompt = ContextManager.SYSTEM_PROMPT;
+        private List<ToolDefinition> tools = List.of();
 
         public Builder model(ChatModel model) {
             this.model = model;
@@ -97,6 +144,11 @@ public final class AgentSession implements AutoCloseable {
 
         public Builder systemPrompt(String systemPrompt) {
             this.systemPrompt = systemPrompt;
+            return this;
+        }
+
+        public Builder tools(List<ToolDefinition> tools) {
+            this.tools = tools != null ? List.copyOf(tools) : List.of();
             return this;
         }
 
