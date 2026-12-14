@@ -4,9 +4,10 @@ import dev.langchain4j.model.chat.ChatModel;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * v06 AgentLoop（支持注入 HarnessExtension 链并感知扩展触发的安全中止）。
+ * v07 AgentLoop（内置 ContextManager 窗口裁剪与超大工具输出截断，并在 Trace 中标记 contextTrimmed）。
  */
 public final class AgentLoop {
 
@@ -26,7 +27,8 @@ public final class AgentLoop {
             int index,
             String outcome, // "tool_calls" or "answer"
             List<ToolEvent> toolEvents,
-            int contextSize
+            int contextSize,
+            boolean contextTrimmed
     ) {}
 
     public record LoopResult(
@@ -38,6 +40,8 @@ public final class AgentLoop {
 
     public record LoopOptions(
             String systemPrompt,
+            int maxContextMessages,
+            int maxToolOutputChars,
             List<HarnessExtension> extensions
     ) {
         public static Builder builder() {
@@ -50,10 +54,22 @@ public final class AgentLoop {
 
         public static final class Builder {
             private String systemPrompt = ContextManager.SYSTEM_PROMPT;
+            private int maxContextMessages = ContextManager.MAX_CONTEXT_MESSAGES;
+            private int maxToolOutputChars = ContextManager.DEFAULT_MAX_TOOL_OUTPUT_CHARS;
             private List<HarnessExtension> extensions = List.of();
 
             public Builder systemPrompt(String systemPrompt) {
                 this.systemPrompt = systemPrompt;
+                return this;
+            }
+
+            public Builder maxContextMessages(int maxContextMessages) {
+                this.maxContextMessages = maxContextMessages;
+                return this;
+            }
+
+            public Builder maxToolOutputChars(int maxToolOutputChars) {
+                this.maxToolOutputChars = maxToolOutputChars;
                 return this;
             }
 
@@ -63,7 +79,7 @@ public final class AgentLoop {
             }
 
             public LoopOptions build() {
-                return new LoopOptions(systemPrompt, extensions);
+                return new LoopOptions(systemPrompt, maxContextMessages, maxToolOutputChars, extensions);
             }
         }
     }
@@ -83,12 +99,23 @@ public final class AgentLoop {
         List<LoopIteration> trace = new ArrayList<>();
         List<ToolEvent> currentToolEvents = new ArrayList<>();
         int[] turnContextSize = {0};
+        AtomicBoolean turnTrimmed = new AtomicBoolean(false);
+
+        List<HarnessExtension> allExtensions = new ArrayList<>();
+        if (options.extensions() != null) {
+            allExtensions.addAll(options.extensions());
+        }
+        allExtensions.add(ContextManager.truncateToolOutputExtension(options.maxToolOutputChars()));
+        allExtensions.add(ContextManager.trimExtension(
+                options.maxContextMessages(),
+                () -> turnTrimmed.set(true)
+        ));
 
         try (AgentSession session = AgentSession.builder()
                 .model(model)
                 .systemPrompt(options.systemPrompt())
                 .tools(tools)
-                .extensions(options.extensions())
+                .extensions(allExtensions)
                 .build()) {
 
             Runnable unsubscribe = session.subscribe(event -> {
@@ -107,7 +134,8 @@ public final class AgentLoop {
                             trace.size() + 1,
                             currentToolEvents.isEmpty() ? "answer" : "tool_calls",
                             List.copyOf(currentToolEvents),
-                            turnContextSize[0]
+                            turnContextSize[0],
+                            turnTrimmed.getAndSet(false)
                     ));
                     case AgentEvent.AgentStart ignored -> {}
                     case AgentEvent.AssistantResponse ignored -> {}
