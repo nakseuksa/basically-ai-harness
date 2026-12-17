@@ -67,11 +67,16 @@ export class PlaywrightBrowserSession implements BrowserBackend {
       try {
         this.browser = await chromium.launch({ headless });
       } catch (err) {
-        const systemChrome = "/usr/bin/google-chrome";
-        if (fs.existsSync(systemChrome)) {
+        const systemCandidates = [
+          "/usr/bin/google-chrome",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+        ];
+        const fallbackExe = systemCandidates.find((p) => fs.existsSync(p));
+        if (fallbackExe) {
           this.browser = await chromium.launch({
             headless,
-            executablePath: systemChrome,
+            executablePath: fallbackExe,
           });
         } else {
           throw err;

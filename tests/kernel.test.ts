@@ -17,6 +17,7 @@ import { MemoryFs } from "../fs/index.js";
 import {
   cloneTask,
   createDelegateSubtaskTool,
+  createManagedPiSession,
   createRootTask,
   executeTask,
   StopControl,
@@ -302,5 +303,121 @@ describe("kernel/: AgentTask, StopControl Signals, Security/MM Hook Pipeline & S
     assert.equal(res.stoppedBy, "success");
     assert.equal(res.answer, "Successfully upvoted story 999");
     assert.equal(um.faux.state.callCount, 1);
+  });
+
+  it("enforces maxConsecutiveToolErrors circuit breaker, AUD-026 post-trim trace.contextSize, and stateful multi-prompt sessions (AUD-004)", async () => {
+    const umErr = createUmProviderArch({ providerId: "um-consec-err" });
+    const runtime = await setupTopology({
+      includeBuiltinProviders: false,
+      providers: [umErr.arch],
+    });
+
+    const flakyTool = defineTool({
+      name: "call_upstream",
+      label: "Call Upstream",
+      description: "Flaky upstream",
+      parameters: Type.Object({}),
+      executionMode: "sequential",
+      execute: async () => {
+        throw new Error("503 Service Unavailable");
+      },
+    });
+
+    umErr.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("call_upstream", {})]),
+      fauxAssistantMessage([fauxToolCall("call_upstream", {})]),
+      fauxAssistantMessage([fauxToolCall("call_upstream", {})]),
+    ]);
+
+    const errRes = await executeTask({
+      runtime,
+      model: umErr.getModel(),
+      prompt: "Call upstream",
+      tools: [flakyTool],
+      taskOptions: { limits: { maxConsecutiveToolErrors: 2 } },
+    });
+    assert.equal(errRes.stoppedBy, "guardrail");
+    assert.ok(errRes.answer.includes("consecutive tool errors"));
+    assert.equal(umErr.faux.state.callCount, 2);
+
+    // AUD-026: trace.contextSize equals post-trim resident count observed by model
+    const umTrim = createUmProviderArch({ providerId: "um-aud026" });
+    runtime.registerProvider(umTrim.arch);
+    const stepTool = defineTool({
+      name: "step",
+      label: "Step",
+      description: "Step",
+      parameters: Type.Object({ n: Type.Number() }),
+      executionMode: "sequential",
+      execute: async (_id, { n }) => ({
+        content: [{ type: "text", text: `step-${n}` }],
+        details: {},
+      }),
+    });
+    const observedSizes: number[] = [];
+    const convLen = (msgs: readonly { role: string }[]) =>
+      msgs.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult").length;
+    umTrim.faux.setResponses([
+      (ctx) => {
+        observedSizes.push(convLen(ctx.messages));
+        return fauxAssistantMessage([fauxToolCall("step", { n: 1 })]);
+      },
+      (ctx) => {
+        observedSizes.push(convLen(ctx.messages));
+        return fauxAssistantMessage([fauxToolCall("step", { n: 2 })]);
+      },
+      (ctx) => {
+        observedSizes.push(convLen(ctx.messages));
+        return fauxAssistantMessage("done");
+      },
+    ]);
+
+    const trimRes = await executeTask({
+      runtime,
+      model: umTrim.getModel(),
+      prompt: "multi-step",
+      tools: [stepTool],
+      taskOptions: { mm: { maxContextMessages: 3 } },
+    });
+    assert.ok(observedSizes[2]! <= 3);
+    assert.equal(trimRes.trace[2]!.contextSize, observedSizes[2]);
+    assert.ok(trimRes.trace.some((t) => t.contextTrimmed));
+
+    // Stateful multi-prompt session preserves active TASK-C anchor across prompts (AUD-004)
+    const umMulti = createUmProviderArch({ providerId: "um-multi-prompt" });
+    runtime.registerProvider(umMulti.arch);
+    let sawTaskC = false;
+    umMulti.faux.setResponses([
+      fauxAssistantMessage("Handled TASK-A"),
+      fauxAssistantMessage([fauxToolCall("step", { n: 1 })]),
+      fauxAssistantMessage([fauxToolCall("step", { n: 2 })]),
+      (ctx) => {
+        sawTaskC = ctx.messages.some(
+          (m) =>
+            m.role === "user" &&
+            (typeof m.content === "string"
+              ? m.content
+              : contentText(m.content)
+            ).includes("TASK-C")
+        );
+        return fauxAssistantMessage("Handled TASK-C");
+      },
+    ]);
+
+    const multiTask = createRootTask({ mm: { maxContextMessages: 3 } });
+    const { session } = await createManagedPiSession({
+      runtime,
+      model: umMulti.getModel(),
+      task: multiTask,
+      tools: [stepTool],
+    });
+    try {
+      await session.prompt("TASK-A: old");
+      await session.prompt("TASK-C: active");
+      assert.equal(sawTaskC, true);
+      assert.equal(session.getLastAssistantText(), "Handled TASK-C");
+    } finally {
+      session.dispose();
+    }
   });
 });

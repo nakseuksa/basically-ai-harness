@@ -2,10 +2,11 @@
   "name": "mini-ai-harness",
   "type": "module",
   "scripts": {
-    "eval": "tsx eval/5-index.ts",
-    "agent": "tsx agent/7-index.ts",
-    "coding": "tsx coding/main.ts",
-    "test": "tsx --test tests/[0-9]*.test.ts",
+    "eval": "tsx userland/eval/model-eval.ts",
+    "agent": "tsx userland/hn-upvoter/main.ts",
+    "coding": "tsx userland/coding-agent/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/lib.test.ts tests/arch.test.ts tests/audit.test.ts tests/topology.test.ts tests/security.test.ts tests/mm.test.ts tests/fs.test.ts tests/drivers.test.ts tests/kernel.test.ts tests/init.test.ts tests/userland-*.test.ts tests/dag-boundary.test.ts",
     "test:e2e": "tsx --test tests/e2e-*.test.ts"
   },
   "devDependencies": {

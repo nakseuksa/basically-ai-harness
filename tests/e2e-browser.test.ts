@@ -1,44 +1,54 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { createUmProviderArch } from "../arch/index.js";
+import { setupTopology } from "../topology/index.js";
 import {
-  fauxAssistantMessage,
-  fauxProvider,
-  fauxToolCall,
-} from "@earendil-works/pi-ai";
-import { BrowserSession } from "../agent/browser.js";
-import { createModelRuntime } from "../agent/2-model.js";
-import { runHarness, verifySuccessfulUpvote } from "../agent/6-harness.js";
-import { DEMO_PASS, DEMO_USER, startLocalHnServer } from "../web/local-hn-server.js";
+  DEMO_PASS,
+  DEMO_USER,
+  runHnUpvoter,
+  startLocalHnServer,
+  verifySuccessfulUpvote,
+} from "../userland/hn-upvoter/index.js";
 
 /**
- * AUD-009：真实 Headless Chromium (Playwright) × LocalHnServer 全链路端到端测试。
- * 运行方式：npm run test:e2e
+ * AUD-009: Real Headless Chromium (Playwright) x LocalHnServer full-stack E2E test.
+ * Run via: npm run test:e2e
  */
-describe("E2E: 真实 Headless Playwright 浏览器 × LocalHnServer 全链路联调", () => {
-  it("E2E-1 导航靶场 -> 解析真实 DOM -> 点击未投票文章触发 302 登录 -> 白名单自动登录回放投票 -> 服务端真实状态翻转", async () => {
+describe("E2E: Real Headless Playwright Browser x LocalHnServer Full Kernel Stack", () => {
+  it("navigates sandbox -> parses real DOM -> triggers 302 login -> allowlisted auto-login replays vote -> server ground-truth flips", async () => {
     const server = await startLocalHnServer();
     try {
-      const modelRuntime = await createModelRuntime();
-      const faux = fauxProvider({ provider: "e2e-browser-ok" });
-      modelRuntime.registerNativeProvider(faux.provider);
+      const um = createUmProviderArch({ providerId: "um-e2e-browser" });
+      const runtime = await setupTopology({
+        includeBuiltinProviders: false,
+        providers: [um.arch],
+      });
 
-      faux.setResponses([
-        fauxAssistantMessage([fauxToolCall("browser_navigate", { url: server.baseUrl })]),
+      um.faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("browser_navigate", { url: server.baseUrl }),
+        ]),
         fauxAssistantMessage([fauxToolCall("browser_get_stories", {})]),
         fauxAssistantMessage([
-          fauxToolCall("browser_has_class", { selector: 'a[id="up_101"]', className: "nosee" }),
+          fauxToolCall("browser_has_class", {
+            selector: 'a[id="up_101"]',
+            className: "nosee",
+          }),
         ]),
-        fauxAssistantMessage([fauxToolCall("browser_click", { selector: 'a[id="up_102"]' })]),
-        fauxAssistantMessage("投票完成（不应额外消耗总结轮）"),
+        fauxAssistantMessage([
+          fauxToolCall("browser_click", { selector: 'a[id="up_102"]' }),
+        ]),
+        fauxAssistantMessage("Upvote done (should not run extra summary turn)"),
       ]);
 
-      const result = await runHarness(
+      const result = await runHnUpvoter(
         `Go to ${server.baseUrl} and upvote the top unvoted story`,
-        faux.getModel(),
+        um.getModel(),
         {
-          modelRuntime,
+          runtime,
           autoLogin: { username: DEMO_USER, password: DEMO_PASS },
-          sessionFactory: () => new BrowserSession({ headless: true }),
+          browserOptions: { headless: true },
           verify: (exec) => {
             const traceCheck = verifySuccessfulUpvote(exec);
             const serverVoted = server.isVoted("102");
@@ -57,7 +67,6 @@ describe("E2E: 真实 Headless Playwright 浏览器 × LocalHnServer 全链路�
       assert.equal(result.stoppedBy, "success");
       assert.equal(result.verification?.passed, true);
 
-      // 验证真实 DOM 解析出了 101(alreadyVoted=true) 与 102(alreadyVoted=false)
       const storiesEvent = result.trace
         .flatMap((i) => i.toolEvents)
         .find((e) => e.tool === "browser_get_stories");
@@ -66,13 +75,12 @@ describe("E2E: 真实 Headless Playwright 浏览器 × LocalHnServer 全链路�
       assert.ok(storiesEvent?.result.includes('"id": "102"'));
       assert.ok(storiesEvent?.result.includes('"alreadyVoted": false'));
 
-      // 验证真实 CSS class 检测准确识别 .nosee
       const classEvent = result.trace
         .flatMap((i) => i.toolEvents)
         .find((e) => e.tool === "browser_has_class");
       assert.ok(classEvent?.result.includes('has class "nosee"'));
 
-      // 验证 Trace 因果时序严格为 [browser_click, harness_auto_login]（AUD-014）
+      // AUD-014: strict causal order [browser_click, harness_auto_login]
       const clickTurn = result.trace.find((i) =>
         i.toolEvents.some((e) => e.tool === "harness_auto_login")
       );
