@@ -140,4 +140,44 @@ describe("lib/: Core Kernel Utilities & Priority HookChain", () => {
     assert.equal(containsToken("An octopus has 3 hearts.", "3"), true);
     assert.equal(containsToken("twenty", "20"), true);
   });
+
+  it("HookChain rejects non-finite priorities and unknown/malformed verdicts fail-closed (F-05)", async () => {
+    const chain = new HookChain<{ p: number }>();
+    for (const badPriority of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          chain.register({
+            point: "p",
+            priority: badPriority,
+            name: "bad-priority",
+            handler: () => ({ verdict: "accept" }),
+          }),
+        (err) => isKernelError(err, "EINVAL")
+      );
+    }
+
+    const unknownVerdictChain = new HookChain<{ p: number }>();
+    unknownVerdictChain.register({
+      point: "p",
+      priority: HOOK_PRIORITY.SECURITY,
+      name: "typo-gate",
+      handler: () => ({ verdict: "deny", reason: "blocked" } as never),
+    });
+    await assert.rejects(
+      () => unknownVerdictChain.run("p", 1, undefined),
+      (err) => isKernelError(err, "EINVAL")
+    );
+
+    const badShapeChain = new HookChain<{ p: number }>();
+    badShapeChain.register({
+      point: "p",
+      priority: HOOK_PRIORITY.SECURITY,
+      name: "bad-shape",
+      handler: () => "block" as never,
+    });
+    await assert.rejects(
+      () => badShapeChain.run("p", 1, undefined),
+      (err) => isKernelError(err, "EINVAL")
+    );
+  });
 });

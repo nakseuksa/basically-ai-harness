@@ -103,4 +103,67 @@ describe("security/: ACL_MASK Attenuation, Syscall SecurityGate & Policy Modules
     assert.equal(isAllowed("javascript://news.ycombinator.com/login"), false);
     assert.equal(isAllowed("https://news.ycombinator.com/item?id=login"), false);
   });
+
+  it("createReadOnlySqlPolicy blocks newline/comment/CTE/stacked/DDL/side-effect bypasses without false positives (F-01)", () => {
+    const gate = new SecurityGate({
+      capabilities: ALL_CAPABILITIES,
+      policies: [createReadOnlySqlPolicy()],
+    });
+
+    const bypassInputs: unknown[] = [
+      { sql: "SELECT 1;\nDROP TABLE users" },
+      { sql: "SELECT 1;\tDELETE FROM users" },
+      { sql: "WITH x AS (\nDELETE FROM users RETURNING *) SELECT * FROM x" },
+      { sql: "/*!50000DROP TABLE users*/" },
+      { sql: "REPLACE INTO users VALUES (1, 'a')" },
+      { sql: "SELECT * INTO backup FROM users" },
+      { sql: "COPY users TO PROGRAM 'id'" },
+      { sql: "ATTACH DATABASE '/tmp/x.db' AS x" },
+      { sql: "PRAGMA writable_schema=1" },
+      { sql: "DO $$BEGIN EXECUTE 'DR'||'OP TABLE users'; END$$" },
+      { sql: "SELECT load_extension('/tmp/evil.so')" },
+      { sql: 'SELECT "load_extension"(\'/tmp/evil.so\')' },
+      { sql: "CALL wipe_all()" },
+      { sql: "VACUUM" },
+      { sql: "EXPLAIN ANALYZE DELETE FROM users" },
+      { sql: "SELECT 1 /* unterminated comment" },
+      { sql: "SELECT 'unterminated string" },
+      { sql: "-- only a comment" },
+      {},
+    ];
+
+    for (const input of bypassInputs) {
+      const res = gate.checkEntry({
+        toolName: "run_sql",
+        input,
+        requiredCapabilities: ["db:read"],
+      });
+      assert.equal(
+        res.allow,
+        false,
+        `Expected SQL input to be blocked: ${JSON.stringify(input)}`
+      );
+    }
+
+    const allowedInputs: unknown[] = [
+      { sql: "SELECT id, name\nFROM users\nWHERE status = 'active';" },
+      { sql: "SELECT * FROM audit_logs WHERE action = 'DELETE' AND note = 'DROP'" },
+      { sql: "/* safe comment */\nWITH active AS (SELECT id FROM users) SELECT * FROM active" },
+      { sql: "SELECT 1", note: "do not update or drop this query" },
+      { sql: "EXPLAIN SELECT * FROM users WHERE id = 1" },
+    ];
+
+    for (const input of allowedInputs) {
+      const res = gate.checkEntry({
+        toolName: "run_sql",
+        input,
+        requiredCapabilities: ["db:read"],
+      });
+      assert.equal(
+        res.allow,
+        true,
+        `Expected legitimate read-only SQL to be allowed: ${JSON.stringify(input)}`
+      );
+    }
+  });
 });

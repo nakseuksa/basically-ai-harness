@@ -7,6 +7,7 @@ export interface FileStat {
 export interface MountOptions {
   readonly readonly?: boolean;
   readonly ignoredDirs?: ReadonlySet<string>;
+  readonly deniedDirs?: ReadonlySet<string>;
   readonly maxReadBytes?: number;
   readonly maxGrepFileBytes?: number;
   readonly maxGrepMatches?: number;
@@ -18,6 +19,16 @@ export const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   "build",
   "target",
   "dist",
+]);
+
+/**
+ * Security-sensitive directories strictly blocked on direct read/write/stat access
+ * (prevents .git/config or .git/hooks tampering and credential disclosure).
+ */
+export const DEFAULT_DENIED_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  ".hg",
+  ".svn",
 ]);
 
 export const DEFAULT_MAX_GREP_FILE_BYTES = 1024 * 1024; // 1 MB

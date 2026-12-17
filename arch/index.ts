@@ -2,7 +2,9 @@ export * from "./generic/types.js";
 export { isLocalEndpoint, parseModelRef } from "./generic/endpoint.js";
 export {
   buildOpenAiCompatPiModel,
+  clonePiModelWithOverrides,
   createGenericModelSpec,
+  createModelSpecFromPiModel,
   DEFAULT_MODEL_CAPABILITIES,
   DEFAULT_MODEL_COST,
   DEFAULT_MODEL_QUIRKS,

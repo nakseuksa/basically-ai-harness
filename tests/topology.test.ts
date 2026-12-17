@@ -195,4 +195,84 @@ describe("topology/: M:N Model <-> Provider Supply Graph, Capabilities & Multi-S
     const orRuntime = await setupTopology({ env: { OPENROUTER_API_KEY: "sk-or" } });
     assert.equal(orRuntime.resolveEndpoint().baseUrl, OPENROUTER_BASE_URL);
   });
+
+  it("enforces catalog overrides without shared-reference mutation, preserves catalog capabilities, and ranks unknown wildcard costs last (F-11)", async () => {
+    const topo = await setupTopology({
+      env: {
+        OPENROUTER_API_KEY: "sk-or-test",
+        OPENAI_API_KEY: "sk-openai-test",
+      },
+      supplies: [
+        {
+          canonicalModelId: "openai/gpt-4o-mini",
+          providerId: "openrouter",
+          wireModelId: "openai/gpt-4o-mini",
+          priority: 1,
+          overrides: { contextWindow: 8_000, maxTokens: 512 },
+        },
+      ],
+    });
+
+    // 1. OpenRouter catalog hit applies supply overrides on piModel and clones object
+    const rawCatalogModel = topo.piRuntime.getModel("openrouter", "openai/gpt-4o-mini");
+    const overridden = topo.resolve("openrouter:openai/gpt-4o-mini");
+    assert.equal(overridden.capabilities.contextWindow, 8_000);
+    assert.equal(overridden.capabilities.maxTokens, 512);
+    assert.equal(overridden.piModel.contextWindow, 8_000);
+    assert.equal(overridden.piModel.maxTokens, 512);
+    if (rawCatalogModel) {
+      assert.notEqual(overridden.piModel, rawCatalogModel);
+      assert.notEqual(rawCatalogModel.maxTokens, 512);
+    }
+
+    // 2. Unregistered OpenRouter catalog model preserves real capabilities & beats unknown-cost wildcard under cost-first
+    const orProvider = topo.piRuntime.getProvider("openrouter");
+    const unregisteredReasoningModel = orProvider
+      ?.getModels()
+      .find(
+        (m) =>
+          !topo.models.find(m.id) &&
+          m.reasoning === true &&
+          m.contextWindow > 128_000 &&
+          m.cost.input + m.cost.output > 0
+      );
+    assert.ok(
+      unregisteredReasoningModel,
+      "Expected at least one unregistered reasoning/high-context model in OpenRouter catalog"
+    );
+
+    const catalogOnly = topo.resolve(unregisteredReasoningModel.id, {
+      filter: {
+        requireReasoning: true,
+        minContextWindow: unregisteredReasoningModel.contextWindow,
+      },
+    });
+    assert.equal(catalogOnly.providerId, "openrouter");
+    assert.equal(catalogOnly.source, "catalog");
+    assert.equal(catalogOnly.capabilities.reasoning, true);
+    assert.equal(
+      catalogOnly.capabilities.contextWindow,
+      unregisteredReasoningModel.contextWindow
+    );
+    assert.notEqual(catalogOnly.piModel, unregisteredReasoningModel);
+
+    // cost-first must pick real catalog-priced openrouter route over unknown-cost openai-compatible wildcard
+    const costWinner = topo.resolve(unregisteredReasoningModel.id, {
+      policy: "cost-first",
+    });
+    assert.equal(costWinner.providerId, "openrouter");
+    assert.equal(costWinner.source, "catalog");
+    assert.equal(costWinner.costKnown, true);
+
+    // 3. Passthrough respects um isLocal: false
+    const remoteUm = createUmProviderArch({
+      providerId: "um-remote-check",
+      isLocal: false,
+    });
+    const umRuntime = await setupTopology({
+      includeBuiltinProviders: false,
+      providers: [remoteUm.arch],
+    });
+    assert.equal(umRuntime.resolve(remoteUm.getModel()).isLocal, false);
+  });
 });

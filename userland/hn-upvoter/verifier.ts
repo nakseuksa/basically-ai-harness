@@ -1,6 +1,10 @@
 import type { VerifyResult } from "../../init/index.js";
 import type { TaskExecutionResult } from "../../kernel/index.js";
-import { FRONTPAGE_PATTERN, type StorySummary } from "./tools.js";
+import {
+  extractClickedUpvoteResult,
+  isFrontpageUrl,
+  type StorySummary,
+} from "./tools.js";
 
 /**
  * AUD-001 + AUD-002 + AUD-017:
@@ -34,10 +38,9 @@ export function verifySuccessfulUpvote(
   let clickedTrapId: string | null = null;
   for (const e of allEvents) {
     if (e.tool === "browser_click" && !e.isError) {
-      const match = JSON.stringify(e.args).match(/up_(\d+)/);
-      const landingUrl = (e.result.split("now at ")[1]?.split("\n")[0] ?? "").trim();
-      if (match && FRONTPAGE_PATTERN.test(landingUrl)) {
-        const storyId = match[1]!;
+      const clicked = extractClickedUpvoteResult(e.result);
+      if (clicked && isFrontpageUrl(clicked.landingUrl)) {
+        const { storyId, landingUrl } = clicked;
         if (alreadyVotedIds.has(storyId)) {
           clickedTrapId = storyId;
           continue;
@@ -57,7 +60,7 @@ export function verifySuccessfulUpvote(
       if (
         replayedId &&
         !alreadyVotedIds.has(replayedId) &&
-        FRONTPAGE_PATTERN.test(redirectedTo)
+        isFrontpageUrl(redirectedTo)
       ) {
         return {
           passed: true,

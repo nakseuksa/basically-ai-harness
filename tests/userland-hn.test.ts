@@ -11,7 +11,9 @@ import { setupTopology } from "../topology/index.js";
 import {
   DEMO_PASS,
   DEMO_USER,
+  FRONTPAGE_PATTERN,
   isAllowedHnLoginUrl,
+  isFrontpageUrl,
   runHnUpvoter,
   startLocalHnServer,
   verifySuccessfulUpvote,
@@ -257,5 +259,61 @@ describe("userland/hn-upvoter: Managed Browser, Allowlisted Auto-Login & Verify 
     } finally {
       await server.close();
     }
+  });
+
+  it("rejects spoofed non-vote selectors containing up_<id> and spoofed frontpage URLs (F-12)", async () => {
+    assert.equal(isFrontpageUrl("https://news.ycombinator.com/news?p=1"), true);
+    assert.equal(isFrontpageUrl("http://127.0.0.1:5555/"), true);
+    assert.equal(
+      isFrontpageUrl("https://evil.com/?u=news.ycombinator.com/"),
+      false
+    );
+    assert.equal(
+      FRONTPAGE_PATTERN.test("https://evil.com/?u=news.ycombinator.com/"),
+      false
+    );
+
+    const um = createUmProviderArch({ providerId: "um-hn-spoof" });
+    const runtime = await setupTopology({
+      includeBuiltinProviders: false,
+      providers: [um.arch],
+    });
+
+    // Accurate backend: non-vote selector a[href="#story-42"]:not(#up_42) has NO element id="up_42"
+    const honestBackend: BrowserBackend = {
+      open: async () => {},
+      navigate: async (u) => `Navigated to ${u}`,
+      getUrl: async () => "https://news.ycombinator.com/news#story-42",
+      getText: async () => "HN front page",
+      fill: async (s) => `Filled "${s}"`,
+      click: async (sel) =>
+        `Clicked "${sel}" — now at https://news.ycombinator.com/news#story-42`,
+      hasClass: async (s, c) => `"${s}" does not have class "${c}"`,
+      evaluate: async <T,>(fn: () => T) => fn(),
+      close: async () => {},
+    };
+
+    um.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("browser_get_stories", {})]),
+      fauxAssistantMessage([
+        fauxToolCall("browser_click", {
+          selector: 'a[href="#story-42"]:not(#up_42)',
+        }),
+      ]),
+      fauxAssistantMessage("Clicked title link instead of upvote."),
+    ]);
+
+    const res = await runHnUpvoter("Upvote top unvoted story", um.getModel(), {
+      runtime,
+      autoLogin: false,
+      maxAttempts: 1,
+      browserFactory: () => honestBackend,
+      storiesExtractor: async () => MOCK_STORIES,
+      verify: verifySuccessfulUpvote,
+    });
+
+    // Neither early-stop hook nor verifySuccessfulUpvote may accept the spoofed click
+    assert.equal(res.stoppedBy, "model");
+    assert.equal(res.verification?.passed, false);
   });
 });

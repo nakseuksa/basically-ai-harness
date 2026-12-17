@@ -1,5 +1,6 @@
 export * from "./types.js";
 export {
+  assertNoDeniedSegment,
   isPathEscaping,
   MAX_SYMLINK_DEPTH,
   normalizeSandboxRelativePath,

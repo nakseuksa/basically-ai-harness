@@ -1,3 +1,5 @@
+import { KernelError } from "./errno.js";
+
 /**
  * Netfilter-inspired numeric priority ladder.
  * Lower numbers execute earlier; equal priorities preserve registration order.
@@ -94,6 +96,12 @@ export class HookChain<
   register<TPoint extends Extract<keyof TPayloadMap, string>, TResult = unknown>(
     entry: HookRegistration<TPoint, TPayloadMap[TPoint], TContextMap[TPoint], TResult>
   ): () => void {
+    if (typeof entry.priority !== "number" || !Number.isFinite(entry.priority)) {
+      throw new KernelError(
+        "EINVAL",
+        `Hook priority must be a finite number (got ${String(entry.priority)} for "${entry.name ?? entry.point}").`
+      );
+    }
     const id = this.nextId++;
     const seq = this.nextSeq++;
     const record: RegisteredHook<string, unknown, unknown, unknown> = {
@@ -187,15 +195,36 @@ export class HookChain<
 
     for (const entry of snapshot) {
       const outcome = await entry.handler(current, ctx);
-      if (!outcome || outcome.verdict === "accept") {
+      if (outcome === undefined || outcome === null) {
+        continue;
+      }
+      if (typeof outcome !== "object" || !("verdict" in outcome)) {
+        throw new KernelError(
+          "EINVAL",
+          `Invalid hook return value from "${entry.name ?? entry.owner ?? entry.point}": expected HookVerdict or void.`
+        );
+      }
+      if (outcome.verdict === "accept") {
         continue;
       }
       if (outcome.verdict === "modify") {
+        if (!("payload" in outcome)) {
+          throw new KernelError(
+            "EINVAL",
+            `Invalid "modify" verdict from "${entry.name ?? entry.owner ?? entry.point}": missing payload.`
+          );
+        }
         current = outcome.payload as TPayloadMap[TPoint];
         modified = true;
         continue;
       }
       if (outcome.verdict === "drop") {
+        if (typeof outcome.reason !== "string") {
+          throw new KernelError(
+            "EINVAL",
+            `Invalid "drop" verdict from "${entry.name ?? entry.owner ?? entry.point}": reason must be a string.`
+          );
+        }
         return {
           verdict: "drop",
           reason: outcome.reason,
@@ -213,6 +242,10 @@ export class HookChain<
           stolenBy: entry.name ?? entry.owner,
         };
       }
+      throw new KernelError(
+        "EINVAL",
+        `Unknown hook verdict "${String((outcome as { verdict?: unknown }).verdict)}" from "${entry.name ?? entry.owner ?? entry.point}".`
+      );
     }
 
     return { verdict: "accept", payload: current, modified };

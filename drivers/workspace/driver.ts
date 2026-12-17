@@ -5,6 +5,7 @@ import {
   type FileSystem,
   type MountOptions,
 } from "../../fs/index.js";
+import { KernelError } from "../../lib/errno.js";
 import { ManagedDevice } from "../base/device.js";
 
 /**
@@ -12,7 +13,7 @@ import { ManagedDevice } from "../base/device.js";
  * (LocalSandboxFs on disk or MemoryFs in RAM).
  */
 export class WorkspaceDevice extends ManagedDevice {
-  readonly fs: FileSystem;
+  private readonly fs: FileSystem;
 
   constructor(
     fsOrRootDir: FileSystem | string,
@@ -35,10 +36,18 @@ export class WorkspaceDevice extends ManagedDevice {
 
   /**
    * Create a read-only sibling device view backed by the same VFS mount.
+   * Automatically revoked when the parent WorkspaceDevice closes.
    */
   async createReadOnlyView(name: string = `${this.name}:ro`): Promise<WorkspaceDevice> {
+    if (!this.isOpen) {
+      throw new KernelError(
+        "ENODEV",
+        `Device "${this.name}" (${this.kind}) is not open (state=${this.state}).`
+      );
+    }
     const ro = new WorkspaceDevice(mountReadOnly(this.fs), { name });
     await ro.open();
+    this.registerDependent(ro);
     return ro;
   }
 

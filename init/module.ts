@@ -29,19 +29,21 @@ export interface KernelModule {
   exit?(ctx: KernelModuleContext): Promise<void> | void;
 }
 
-interface LoadedModuleRecord {
+export interface LoadedModuleRecord {
   readonly module: KernelModule;
-  readonly policyNames: string[];
+  readonly policies: SecurityPolicy[];
 }
 
 /**
  * Loadable KernelModule registry (inspired by Linux kernel/module.c):
- * - Validates prerequisite dependencies on load.
+ * - Validates prerequisite dependencies on load and guards against concurrent duplicate loads.
+ * - Rolls back partial hook/policy registrations if init() throws.
  * - Blocks unloading while dependent modules remain loaded (reverse-use check).
- * - Automatically strips hooks and security policies owned by an unloaded module.
+ * - Strips hooks by owner and security policies by exact object identity on unload.
  */
 export class ModuleManager {
   private readonly loaded = new Map<string, LoadedModuleRecord>();
+  private readonly loading = new Set<string>();
   private readonly loadOrder: string[] = [];
 
   list(): readonly string[] {
@@ -54,12 +56,13 @@ export class ModuleManager {
 
   async load(
     mod: KernelModule,
-    createCtx: (owner: string, record: LoadedModuleRecord) => KernelModuleContext
+    createCtx: (owner: string, record: LoadedModuleRecord) => KernelModuleContext,
+    onCleanupOwner?: (owner: string, policies: readonly SecurityPolicy[]) => void
   ): Promise<void> {
-    if (this.loaded.has(mod.name)) {
+    if (this.loaded.has(mod.name) || this.loading.has(mod.name)) {
       throw new KernelError(
         "EBUSY",
-        `Kernel module "${mod.name}" is already loaded.`
+        `Kernel module "${mod.name}" is already loaded or currently loading.`
       );
     }
 
@@ -72,17 +75,25 @@ export class ModuleManager {
       }
     }
 
-    const record: LoadedModuleRecord = { module: mod, policyNames: [] };
+    const record: LoadedModuleRecord = { module: mod, policies: [] };
     const ctx = createCtx(mod.name, record);
-    await mod.init(ctx);
-    this.loaded.set(mod.name, record);
-    this.loadOrder.push(mod.name);
+    this.loading.add(mod.name);
+    try {
+      await mod.init(ctx);
+      this.loaded.set(mod.name, record);
+      this.loadOrder.push(mod.name);
+    } catch (err) {
+      onCleanupOwner?.(mod.name, record.policies);
+      throw err;
+    } finally {
+      this.loading.delete(mod.name);
+    }
   }
 
   async unload(
     name: string,
     createCtx: (owner: string, record: LoadedModuleRecord) => KernelModuleContext,
-    onCleanupOwner: (owner: string, policyNames: readonly string[]) => void
+    onCleanupOwner: (owner: string, policies: readonly SecurityPolicy[]) => void
   ): Promise<void> {
     const record = this.loaded.get(name);
     if (!record) {
@@ -106,7 +117,7 @@ export class ModuleManager {
     try {
       await record.module.exit?.(ctx);
     } finally {
-      onCleanupOwner(name, record.policyNames);
+      onCleanupOwner(name, record.policies);
       this.loaded.delete(name);
       const idx = this.loadOrder.indexOf(name);
       if (idx >= 0) this.loadOrder.splice(idx, 1);
@@ -115,13 +126,25 @@ export class ModuleManager {
 
   async unloadAll(
     createCtx: (owner: string, record: LoadedModuleRecord) => KernelModuleContext,
-    onCleanupOwner: (owner: string, policyNames: readonly string[]) => void
+    onCleanupOwner: (owner: string, policies: readonly SecurityPolicy[]) => void
   ): Promise<void> {
     const reversed = [...this.loadOrder].reverse();
+    const errors: unknown[] = [];
     for (const name of reversed) {
       if (this.loaded.has(name)) {
-        await this.unload(name, createCtx, onCleanupOwner);
+        try {
+          await this.unload(name, createCtx, onCleanupOwner);
+        } catch (err) {
+          errors.push(err);
+        }
       }
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) {
+      throw new AggregateError(
+        errors,
+        `Failed to unload ${errors.length} kernel module(s).`
+      );
     }
   }
 }

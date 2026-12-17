@@ -1,7 +1,8 @@
-import type { Model } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   ModelCapabilities,
   ModelCost,
+  ModelInputModality,
   ModelQuirks,
   ModelSpec,
   SupplyOverrides,
@@ -40,6 +41,65 @@ export function createGenericModelSpec(id: string): ModelSpec {
     },
     defaultCost: { ...DEFAULT_MODEL_COST },
     quirks: { ...DEFAULT_MODEL_QUIRKS },
+  };
+}
+
+/**
+ * Construct a ModelSpec directly from a native Pi catalog Model so unregistered
+ * catalog models retain their real contextWindow, maxTokens, reasoning, and cost.
+ */
+export function createModelSpecFromPiModel(
+  canonicalId: string,
+  model: Model<Api>
+): ModelSpec {
+  const family = canonicalId.includes("/") ? canonicalId.split("/")[0]! : "generic";
+  const input: ModelInputModality[] = model.input.filter(
+    (m): m is ModelInputModality => m === "text" || m === "image"
+  );
+  return {
+    canonicalId,
+    displayName: model.name || canonicalId,
+    family,
+    aliases: [],
+    capabilities: {
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      input: input.length > 0 ? input : ["text"],
+      reasoning: Boolean(model.reasoning),
+      supportsTools: true,
+      supportsParallelTools: true,
+    },
+    defaultCost: { ...model.cost },
+    quirks: { ...DEFAULT_MODEL_QUIRKS },
+  };
+}
+
+/**
+ * Clone a Pi catalog Model and apply monotonic capability ceilings and supply overrides.
+ * Never returns the shared catalog reference directly.
+ */
+export function clonePiModelWithOverrides(
+  baseModel: Model<Api>,
+  spec: ModelSpec,
+  overrides?: SupplyOverrides
+): Model<Api> {
+  const contextWindow = Math.min(
+    baseModel.contextWindow,
+    spec.capabilities.contextWindow,
+    overrides?.contextWindow ?? Number.POSITIVE_INFINITY
+  );
+  const maxTokens = Math.min(
+    baseModel.maxTokens,
+    spec.capabilities.maxTokens,
+    overrides?.maxTokens ?? Number.POSITIVE_INFINITY
+  );
+  return {
+    ...baseModel,
+    baseUrl: overrides?.baseUrl ?? baseModel.baseUrl,
+    input: [...baseModel.input],
+    cost: { ...(overrides?.cost ?? baseModel.cost) },
+    contextWindow,
+    maxTokens,
   };
 }
 

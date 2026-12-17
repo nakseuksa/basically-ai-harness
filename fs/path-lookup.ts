@@ -150,3 +150,23 @@ export function normalizeSandboxRelativePath(relativePath: string): string {
   }
   return normalized === "." ? "" : normalized;
 }
+
+/**
+ * Reject any path traversing or targeting a security-protected directory segment
+ * (e.g., .git, .hg, .svn) so ignored VCS metadata cannot be read or tampered with.
+ */
+export function assertNoDeniedSegment(
+  relativePath: string,
+  deniedDirs: ReadonlySet<string>
+): void {
+  if (deniedDirs.size === 0) return;
+  const segments = relativePath.replace(/\\/g, "/").split("/");
+  for (const seg of segments) {
+    if (seg && deniedDirs.has(seg)) {
+      throw new KernelError(
+        "EACCES",
+        `Security violation: access to protected directory "${seg}" is denied -> ${relativePath}`
+      );
+    }
+  }
+}

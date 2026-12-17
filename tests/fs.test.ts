@@ -115,4 +115,71 @@ describe("fs/: VFS Sandbox Path Lookup, LocalSandboxFs, MemoryFs & MountTable", 
       (err) => isKernelError(err, "EROFS")
     );
   });
+
+  it("blocks direct and symlinked access to protected VCS dirs (.git/.hg/.svn) and rejects root writeFile (F-09)", async () => {
+    const parentTmp = await fs.mkdtemp(path.join(os.tmpdir(), "vfs-parent-"));
+    const sandbox = path.join(parentTmp, "repo");
+    await fs.mkdir(path.join(sandbox, ".git"), { recursive: true });
+    await fs.writeFile(
+      path.join(sandbox, ".git", "config"),
+      "[core]\n\tbare = false\n",
+      "utf8"
+    );
+    await fs.symlink(
+      path.join(sandbox, ".git", "config"),
+      path.join(sandbox, "git-link")
+    );
+
+    try {
+      const localFs = new LocalSandboxFs(sandbox);
+
+      for (const target of [".git/config", "git-link"]) {
+        await assert.rejects(
+          () => localFs.readFile(target),
+          (err) => isKernelError(err, "EACCES")
+        );
+        await assert.rejects(
+          () => localFs.stat(target),
+          (err) => isKernelError(err, "EACCES")
+        );
+        await assert.rejects(
+          () => localFs.replaceInFile(target, "bare = false", "bare = true"),
+          (err) => isKernelError(err, "EACCES")
+        );
+      }
+      await assert.rejects(
+        () => localFs.writeFile(".git/hooks/pre-commit", "#!/bin/sh\necho pwn\n"),
+        (err) => isKernelError(err, "EACCES")
+      );
+
+      // writeFile(".") must fail with EINVAL and leave no temp file in parentTmp
+      await assert.rejects(
+        () => localFs.writeFile(".", "bad"),
+        (err) => isKernelError(err, "EINVAL")
+      );
+      const parentEntries = await fs.readdir(parentTmp);
+      assert.deepEqual(parentEntries, ["repo"]);
+
+      // MemoryFs enforces the exact same deniedDirs protection
+      const memFs = new MemoryFs({ ".git/config": "[core]\n\tbare = false\n" });
+      await assert.rejects(
+        () => memFs.readFile(".git/config"),
+        (err) => isKernelError(err, "EACCES")
+      );
+      await assert.rejects(
+        () => memFs.writeFile(".git/config", "evil"),
+        (err) => isKernelError(err, "EACCES")
+      );
+      await assert.rejects(
+        () => memFs.replaceInFile(".git/config", "false", "true"),
+        (err) => isKernelError(err, "EACCES")
+      );
+      await assert.rejects(
+        () => memFs.stat(".git/config"),
+        (err) => isKernelError(err, "EACCES")
+      );
+    } finally {
+      await fs.rm(parentTmp, { recursive: true, force: true });
+    }
+  });
 });

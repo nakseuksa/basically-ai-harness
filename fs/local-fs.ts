@@ -2,8 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { KernelError } from "../lib/errno.js";
-import { resolveSafePath, resolveSafeRealPath } from "./path-lookup.js";
 import {
+  assertNoDeniedSegment,
+  resolveSafePath,
+  resolveSafeRealPath,
+} from "./path-lookup.js";
+import {
+  DEFAULT_DENIED_DIRS,
   DEFAULT_IGNORED_DIRS,
   DEFAULT_MAX_GREP_FILE_BYTES,
   DEFAULT_MAX_GREP_MATCHES,
@@ -32,6 +37,7 @@ export class LocalSandboxFs implements FileSystem {
   readonly root: string;
   readonly readonly: boolean;
   private readonly ignoredDirs: ReadonlySet<string>;
+  private readonly deniedDirs: ReadonlySet<string>;
   private readonly maxReadBytes: number;
   private readonly maxGrepFileBytes: number;
   private readonly maxGrepMatches: number;
@@ -40,6 +46,7 @@ export class LocalSandboxFs implements FileSystem {
     this.root = path.resolve(rootDir);
     this.readonly = options.readonly ?? false;
     this.ignoredDirs = options.ignoredDirs ?? DEFAULT_IGNORED_DIRS;
+    this.deniedDirs = options.deniedDirs ?? DEFAULT_DENIED_DIRS;
     this.maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_FILE_BYTES;
     this.maxGrepFileBytes =
       options.maxGrepFileBytes ?? DEFAULT_MAX_GREP_FILE_BYTES;
@@ -54,10 +61,22 @@ export class LocalSandboxFs implements FileSystem {
     return resolveSafeRealPath(this.root, relativePath);
   }
 
+  private async resolveAllowedRealPath(
+    relativePath: string
+  ): Promise<{ realRoot: string; target: string }> {
+    assertNoDeniedSegment(relativePath, this.deniedDirs);
+    const target = await this.resolveSafeRealPath(relativePath);
+    const realRoot = await fs.realpath(this.root);
+    const realRel = path.relative(realRoot, target);
+    assertNoDeniedSegment(realRel, this.deniedDirs);
+    return { realRoot, target };
+  }
+
   asReadOnly(): LocalSandboxFs {
     return new LocalSandboxFs(this.root, {
       readonly: true,
       ignoredDirs: this.ignoredDirs,
+      deniedDirs: this.deniedDirs,
       maxReadBytes: this.maxReadBytes,
       maxGrepFileBytes: this.maxGrepFileBytes,
       maxGrepMatches: this.maxGrepMatches,
@@ -65,7 +84,7 @@ export class LocalSandboxFs implements FileSystem {
   }
 
   async stat(relativePath: string): Promise<FileStat> {
-    const file = await this.resolveSafeRealPath(relativePath);
+    const { target: file } = await this.resolveAllowedRealPath(relativePath);
     try {
       const s = await fs.stat(file);
       return {
@@ -91,7 +110,9 @@ export class LocalSandboxFs implements FileSystem {
         if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (this.ignoredDirs.has(entry.name)) continue;
+          if (this.ignoredDirs.has(entry.name) || this.deniedDirs.has(entry.name)) {
+            continue;
+          }
           await walk(full);
         } else if (entry.isFile()) {
           out.push(path.relative(this.root, full).replace(/\\/g, "/"));
@@ -161,7 +182,7 @@ export class LocalSandboxFs implements FileSystem {
     startLine?: number,
     endLine?: number
   ): Promise<string> {
-    const file = await this.resolveSafeRealPath(relativePath);
+    const { target: file } = await this.resolveAllowedRealPath(relativePath);
     const s = await fs.stat(file);
     if (s.size > this.maxReadBytes) {
       throw new KernelError(
@@ -183,7 +204,13 @@ export class LocalSandboxFs implements FileSystem {
 
   async writeFile(relativePath: string, content: string): Promise<void> {
     this.ensureWritable(relativePath);
-    const file = await this.resolveSafeRealPath(relativePath);
+    const { realRoot, target: file } = await this.resolveAllowedRealPath(relativePath);
+    if (file === realRoot) {
+      throw new KernelError(
+        "EINVAL",
+        "Path must name a file inside the workspace sandbox, not the workspace root."
+      );
+    }
     await fs.mkdir(path.dirname(file), { recursive: true });
     await this.atomicWrite(file, content);
   }
@@ -194,7 +221,7 @@ export class LocalSandboxFs implements FileSystem {
     newText: string
   ): Promise<string> {
     this.ensureWritable(relativePath);
-    const file = await this.resolveSafeRealPath(relativePath);
+    const { target: file } = await this.resolveAllowedRealPath(relativePath);
     if (!oldText) {
       throw new KernelError("EINVAL", "oldText must not be empty.");
     }

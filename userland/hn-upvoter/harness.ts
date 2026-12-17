@@ -15,9 +15,16 @@ import { setupTopology, type ComputeRuntime } from "../../topology/index.js";
 import { attachHnUpvoterHooks } from "./hooks.js";
 import { createHnStoriesTool, type StorySummary } from "./tools.js";
 
+export interface HnUpvoterAttemptState {
+  readonly browser: BrowserDevice;
+}
+
 export interface HnUpvoterOptions {
   readonly runtime?: ComputeRuntime;
-  readonly verify?: (exec: TaskExecutionResult) => Promise<VerifyResult> | VerifyResult;
+  readonly verify?: (
+    exec: TaskExecutionResult,
+    state?: HnUpvoterAttemptState
+  ) => Promise<VerifyResult> | VerifyResult;
   readonly maxAttempts?: number;
   readonly taskOptions?: CreateTaskOptions;
   readonly autoLogin?: { readonly username: string; readonly password: string } | false;
@@ -55,7 +62,13 @@ export async function runHnUpvoter(
         ? options.browserFactory()
         : new BrowserDevice(options.browserOptions);
       const browser =
-        created instanceof BrowserDevice ? created : new BrowserDevice(created);
+        created instanceof BrowserDevice
+          ? created
+          : new BrowserDevice(
+              created,
+              "browser",
+              options.browserOptions?.navigationPolicy
+            );
 
       await browser.open();
       task.resources.mount("browser", browser, "owned");
@@ -77,9 +90,11 @@ export async function runHnUpvoter(
         }),
       ];
 
-      return { tools };
+      return { tools, state: { browser } };
     },
-    verify: options.verify ? (exec) => options.verify!(exec) : undefined,
+    verify: options.verify
+      ? (exec, state) => options.verify!(exec, state)
+      : undefined,
   });
 }
 

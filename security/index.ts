@@ -16,7 +16,11 @@ export {
   type SyscallEntryInput,
   type SyscallExitInput,
 } from "./gate.js";
-export { createReadOnlySqlPolicy } from "./modules/sql-readonly.js";
+export {
+  createReadOnlySqlPolicy,
+  validateReadOnlySql,
+  type ReadOnlySqlPolicyOptions,
+} from "./modules/sql-readonly.js";
 export { createPatternRedactorPolicy } from "./modules/redactor.js";
 export {
   createUrlAllowlist,

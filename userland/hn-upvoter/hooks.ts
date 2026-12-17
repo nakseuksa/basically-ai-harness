@@ -2,7 +2,11 @@ import type { BrowserDevice } from "../../drivers/index.js";
 import type { AgentTask } from "../../kernel/index.js";
 import { HOOK_PRIORITY } from "../../lib/index.js";
 import { createUrlAllowlist } from "../../security/index.js";
-import { FRONTPAGE_PATTERN, type StorySummary } from "./tools.js";
+import {
+  extractClickedUpvoteResult,
+  isFrontpageUrl,
+  type StorySummary,
+} from "./tools.js";
 
 const NAVIGATION_TOOLS = new Set(["browser_click", "browser_navigate"]);
 
@@ -72,26 +76,30 @@ export function attachHnUpvoterHooks(
         return { verdict: "accept" };
       }
 
-      // 1. Direct upvote click detection (AUD-001: ignore alreadyVoted trap stories)
-      if (
-        payload.toolName === "browser_click" &&
-        FRONTPAGE_PATTERN.test(resultText)
-      ) {
-        syncAlreadyVoted();
-        const match = resultText.match(/up_(\d+)/);
-        if (match && !knownAlreadyVotedIds.has(match[1]!)) {
-          currentTask.stop.raise({
-            kind: "success",
-            reason: formatSuccessReason(match[1]!, options.getStories()),
-            source: "hn-upvoter:click",
-          });
-          return { verdict: "accept" };
+      // 1. Direct upvote click detection (AUD-001: require verified DOM element id="up_<id>" + frontpage URL)
+      if (payload.toolName === "browser_click") {
+        const clicked = extractClickedUpvoteResult(resultText);
+        if (clicked && isFrontpageUrl(clicked.landingUrl)) {
+          syncAlreadyVoted();
+          if (!knownAlreadyVotedIds.has(clicked.storyId)) {
+            currentTask.stop.raise({
+              kind: "success",
+              reason: formatSuccessReason(clicked.storyId, options.getStories()),
+              source: "hn-upvoter:click",
+            });
+            return { verdict: "accept" };
+          }
         }
       }
 
       // 2. Allowlisted auto-login recovery after navigation/click redirects
       if (options.credentials && NAVIGATION_TOOLS.has(payload.toolName)) {
-        const currentUrl = await options.browser.getUrl();
+        let currentUrl = "";
+        try {
+          currentUrl = await options.browser.getUrl();
+        } catch {
+          return { verdict: "accept" };
+        }
         if (!isAllowedHnLoginUrl(currentUrl)) {
           return { verdict: "accept" };
         }
@@ -117,7 +125,7 @@ export function attachHnUpvoterHooks(
           syncAlreadyVoted();
 
           const aux =
-            pendingVoteId && FRONTPAGE_PATTERN.test(landingUrl)
+            pendingVoteId && isFrontpageUrl(landingUrl)
               ? {
                   tool: "harness_auto_login",
                   args: { url: currentUrl, replayedVoteId: pendingVoteId },
@@ -131,7 +139,7 @@ export function attachHnUpvoterHooks(
 
           if (
             pendingVoteId &&
-            FRONTPAGE_PATTERN.test(landingUrl) &&
+            isFrontpageUrl(landingUrl) &&
             !knownAlreadyVotedIds.has(pendingVoteId)
           ) {
             currentTask.stop.raise({

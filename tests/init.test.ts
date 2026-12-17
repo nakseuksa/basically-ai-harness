@@ -8,13 +8,15 @@ import {
 import { createUmProviderArch } from "../arch/index.js";
 import {
   createWorkspaceTools,
+  ManagedDevice,
   ResourceTable,
   WorkspaceDevice,
 } from "../drivers/index.js";
 import { MemoryFs } from "../fs/index.js";
-import { bootKernel, type KernelModule } from "../init/index.js";
+import { bootKernel, runSupervised, type KernelModule } from "../init/index.js";
 import { isKernelError } from "../lib/index.js";
 import { createPatternRedactorPolicy } from "../security/index.js";
+import { setupTopology } from "../topology/index.js";
 
 describe("init/: Staged bootKernel, ModuleManager Dependency Checks & PID 1 Supervisor", () => {
   it("ModuleManager validates dependencies, blocks unloading required modules, and unloads in LIFO order", async () => {
@@ -142,5 +144,145 @@ describe("init/: Staged bootKernel, ModuleManager Dependency Checks & PID 1 Supe
     // Job-scoped workspace device closed automatically after final verify
     assert.equal(ws.state, "closed");
     assert.ok((await mem.readFile("src/pricing.ts")).includes("p * 0.90"));
+  });
+
+  it("unloads module security policies by object identity (preserving default redactors) and rolls back failed/concurrent loads (F-06)", async () => {
+    const defaultRedactor = createPatternRedactorPolicy(/sk-\w+/g, "[KEY]");
+    const pluginRedactor = createPatternRedactorPolicy(/SECRET/g, "[SECRET]");
+    assert.equal(defaultRedactor.name, "pattern-redactor");
+    assert.equal(pluginRedactor.name, "pattern-redactor");
+
+    const kernel = await bootKernel({
+      topology: { includeBuiltinProviders: false },
+      defaultSecurityPolicies: [defaultRedactor],
+    });
+
+    await kernel.loadModule({
+      name: "plugin-same-name",
+      init(ctx) {
+        ctx.addSecurityPolicy(pluginRedactor);
+      },
+    });
+    assert.equal(kernel.getSecurityPolicies().length, 2);
+
+    await kernel.unloadModule("plugin-same-name");
+    assert.deepEqual(kernel.getSecurityPolicies(), [defaultRedactor]);
+
+    // Failed init rolls back any partially added policy
+    await assert.rejects(
+      () =>
+        kernel.loadModule({
+          name: "broken-mod",
+          init(ctx) {
+            ctx.addSecurityPolicy(
+              createPatternRedactorPolicy(/LEAK/g, "[LEAK]", "partial-policy")
+            );
+            throw new Error("init exploded");
+          },
+        }),
+      /init exploded/
+    );
+    assert.equal(kernel.modules.has("broken-mod"), false);
+    assert.deepEqual(kernel.getSecurityPolicies(), [defaultRedactor]);
+
+    // Concurrent duplicate load rejects with EBUSY
+    let releaseInit!: () => void;
+    const slowMod: KernelModule = {
+      name: "slow-mod",
+      async init() {
+        await new Promise<void>((r) => {
+          releaseInit = r;
+        });
+      },
+    };
+    const p1 = kernel.loadModule(slowMod);
+    await assert.rejects(
+      () => kernel.loadModule(slowMod),
+      (err) => isKernelError(err, "EBUSY")
+    );
+    releaseInit();
+    await p1;
+    assert.deepEqual(kernel.modules.list(), ["slow-mod"]);
+    await kernel.shutdown();
+  });
+
+  it("runSupervised closes attempt-owned devices on resolve/verify failure, keeps them open during verify, and validates maxAttempts (F-08, F-12)", async () => {
+    const um = createUmProviderArch({ providerId: "um-sup-cleanup" });
+    const runtime = await setupTopology({
+      includeBuiltinProviders: false,
+      providers: [um.arch],
+    });
+
+    class TrackedDevice extends ManagedDevice {
+      opened = false;
+      closed = false;
+      constructor() {
+        super("tracked", "browser");
+      }
+      protected onOpen() {
+        this.opened = true;
+      }
+      protected onClose() {
+        this.closed = true;
+      }
+    }
+
+    // 1. Failure inside runtime.resolve() still closes attempt-owned device
+    const dResolve = new TrackedDevice();
+    await assert.rejects(
+      () =>
+        runSupervised({
+          runtime,
+          model: um.getModel(),
+          prompt: "fail resolve",
+          resolveOptions: { filter: { minContextWindow: 1e15 } },
+          setupAttempt: async ({ task }) => {
+            await dResolve.open();
+            task.resources.mount("browser", dResolve, "owned");
+            return { tools: [] };
+          },
+        }),
+      (err) => isKernelError(err, "ENOENT")
+    );
+    assert.equal(dResolve.opened, true);
+    assert.equal(dResolve.closed, true);
+    assert.equal(dResolve.state, "closed");
+
+    // 2. Attempt-owned device stays open during verify() for live inspection, then closes deterministically
+    const dLive = new TrackedDevice();
+    let deviceOpenDuringVerify = false;
+    um.faux.setResponses([fauxAssistantMessage("done")]);
+    const okRes = await runSupervised({
+      runtime,
+      model: um.getModel(),
+      prompt: "live verify",
+      setupAttempt: async ({ task }) => {
+        await dLive.open();
+        task.resources.mount("browser", dLive, "owned");
+        return { tools: [], state: dLive };
+      },
+      verify: (_exec, dev) => {
+        deviceOpenDuringVerify = Boolean(dev?.isOpen);
+        return { passed: true, reason: "inspected live device" };
+      },
+    });
+    assert.equal(okRes.verification?.passed, true);
+    assert.equal(deviceOpenDuringVerify, true);
+    assert.equal(dLive.state, "closed");
+
+    // 3. Invalid maxAttempts rejected with EINVAL
+    for (const badMax of [Number.NaN, 0, -1, 2.5, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        () =>
+          runSupervised({
+            runtime,
+            model: um.getModel(),
+            prompt: "bad maxAttempts",
+            maxAttempts: badMax,
+            setupAttempt: () => ({ tools: [] }),
+          }),
+        (err) => isKernelError(err, "EINVAL")
+      );
+    }
   });
 });

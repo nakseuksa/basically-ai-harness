@@ -1,4 +1,7 @@
-import { buildOpenAiCompatPiModel } from "../../generic/defaults.js";
+import {
+  buildOpenAiCompatPiModel,
+  clonePiModelWithOverrides,
+} from "../../generic/defaults.js";
 import type { ProviderArch, SupplyDeclaration } from "../../generic/types.js";
 import {
   detectOpenRouterEndpoint,
@@ -83,7 +86,7 @@ export const openrouterProviderArch: ProviderArch = {
   buildPiModel: (spec, supply, endpoint, catalog) => {
     const catalogHit = catalog.getModel(OPENROUTER_PROVIDER_ID, supply.wireModelId);
     if (catalogHit) {
-      return catalogHit;
+      return clonePiModelWithOverrides(catalogHit, spec, supply.overrides);
     }
     return buildOpenAiCompatPiModel(
       spec,

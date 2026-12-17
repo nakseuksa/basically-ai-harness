@@ -173,4 +173,206 @@ describe("drivers/: ManagedDevice Active Revocation, ResourceTable, Browser & Wo
       (err) => isKernelError(err, "ENODEV")
     );
   });
+
+  it("BrowserDevice enforces default navigation URL policy (blocks file:/SSRF/loopback) and honors allowedOrigins (F-02)", async () => {
+    const visited: string[] = [];
+    const makeMockBackend = (): BrowserBackend => ({
+      open: async () => {},
+      navigate: async (u) => {
+        visited.push(u);
+        return `Navigated to ${u}`;
+      },
+      getUrl: async () => visited[visited.length - 1] ?? "about:blank",
+      getText: async () => "",
+      fill: async () => "",
+      click: async () => "",
+      hasClass: async () => "",
+      evaluate: async <T,>(fn: () => T) => fn(),
+      close: async () => {},
+    });
+
+    const defaultBrowser = new BrowserDevice(makeMockBackend());
+    await defaultBrowser.open();
+
+    const blockedUrls = [
+      "file:///etc/passwd",
+      "chrome://settings",
+      "javascript:alert(1)",
+      "data:text/html,<h1>hi</h1>",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://10.0.0.1/admin",
+      "http://192.168.1.1/",
+      "http://127.0.0.1:8080/",
+      "http://localhost:3000/login",
+      "http://[::1]:8080/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://metadata.google.internal/computeMetadata/v1/",
+    ];
+
+    for (const url of blockedUrls) {
+      await assert.rejects(
+        () => defaultBrowser.navigate(url),
+        (err) => isKernelError(err, "EACCES"),
+        `Expected browser navigation to block: ${url}`
+      );
+    }
+    assert.deepEqual(visited, []);
+
+    await defaultBrowser.navigate("https://example.com/docs");
+    assert.deepEqual(visited, ["https://example.com/docs"]);
+    await defaultBrowser.close();
+
+    // Explicit allowedOrigins pins a specific local server origin
+    const localBrowser = new BrowserDevice(makeMockBackend(), "local-browser", {
+      allowedOrigins: ["http://127.0.0.1:43210"],
+    });
+    await localBrowser.open();
+    await localBrowser.navigate("http://127.0.0.1:43210/news");
+    await assert.rejects(
+      () => localBrowser.navigate("http://127.0.0.1:9999/login"),
+      (err) => isKernelError(err, "EACCES")
+    );
+    await assert.rejects(
+      () => localBrowser.navigate("https://example.com/"),
+      (err) => isKernelError(err, "EACCES")
+    );
+    await localBrowser.close();
+  });
+
+  it("ManagedDevice prevents close-during-open resurrection, deduplicates concurrent open, and recovers after failed open (F-07)", async () => {
+    let releaseOpen!: () => void;
+    let openCalls = 0;
+    let closeCalls = 0;
+
+    class SlowOpenDevice extends ManagedDevice {
+      constructor() {
+        super("slow-dev", "test");
+      }
+      protected async onOpen() {
+        openCalls += 1;
+        await new Promise<void>((r) => {
+          releaseOpen = r;
+        });
+      }
+      protected onClose() {
+        closeCalls += 1;
+      }
+      ping() {
+        return this.withActive(() => "pong");
+      }
+    }
+
+    // 1. close() while open() is in flight must not resurrect the device
+    const d1 = new SlowOpenDevice();
+    const openP = d1.open();
+    assert.equal(d1.state, "opening");
+    const closeP = d1.close();
+    assert.equal(d1.state, "revoking");
+    releaseOpen();
+
+    await closeP;
+    await assert.rejects(
+      () => openP,
+      (err) => isKernelError(err, "ENODEV")
+    );
+    assert.equal(d1.state, "closed");
+    assert.equal(openCalls, 1);
+    assert.equal(closeCalls, 1);
+    await assert.rejects(
+      () => d1.ping(),
+      (err) => isKernelError(err, "ENODEV")
+    );
+
+    // 2. Concurrent open() calls deduplicate onOpen()
+    openCalls = 0;
+    closeCalls = 0;
+    const d2 = new SlowOpenDevice();
+    const pA = d2.open();
+    const pB = d2.open();
+    releaseOpen();
+    await Promise.all([pA, pB]);
+    assert.equal(openCalls, 1);
+    assert.equal(d2.state, "open");
+    await d2.close();
+    assert.equal(closeCalls, 1);
+
+    // 3. Failed open() resets cleanly to "created" and allows retry
+    let shouldFail = true;
+    class FlakyDevice extends ManagedDevice {
+      closed = false;
+      constructor() {
+        super("flaky", "test");
+      }
+      protected onOpen() {
+        if (shouldFail) throw new Error("launch failed");
+      }
+      protected onClose() {
+        this.closed = true;
+      }
+    }
+    const d3 = new FlakyDevice();
+    await assert.rejects(() => d3.open(), /launch failed/);
+    assert.equal(d3.state, "created");
+    shouldFail = false;
+    await d3.open();
+    assert.equal(d3.state, "open");
+    await d3.close();
+    assert.equal(d3.closed, true);
+  });
+
+  it("ResourceTable blocks silent remount/borrow overwrites, prevents closing borrowed handles, and cascades WorkspaceDevice read-only view revocation (F-15)", async () => {
+    const devA = new DelayedTestDevice("A");
+    const devB = new DelayedTestDevice("B");
+    await devA.open();
+    await devB.open();
+
+    const parent = new ResourceTable();
+    parent.mount("slot", devA, "owned");
+
+    // Duplicate mount throws EBUSY instead of silently dropping devA
+    assert.throws(
+      () => parent.mount("slot", devB, "owned"),
+      (err) => isKernelError(err, "EBUSY")
+    );
+
+    const child = new ResourceTable();
+    child.borrowFrom(parent, ["slot"]);
+    const borrowed = child.get<DelayedTestDevice>("slot")!;
+
+    // Child cannot close parent's borrowed device
+    await assert.rejects(
+      () => borrowed.close(),
+      (err) => isKernelError(err, "EPERM")
+    );
+    assert.equal(devA.isOpen, true);
+
+    // Child owning a same-named slot rejects borrowFrom collision
+    const child2 = new ResourceTable();
+    child2.mount("slot", devB, "owned");
+    assert.throws(
+      () => child2.borrowFrom(parent, ["slot"]),
+      (err) => isKernelError(err, "EBUSY")
+    );
+
+    await parent.releaseAll();
+    await child2.releaseAll();
+
+    // WorkspaceDevice closing cascades revocation to its createReadOnlyView()
+    const ws = new WorkspaceDevice(new MemoryFs({ "a.txt": "hello\n" }));
+    await ws.open();
+    const ro = await ws.createReadOnlyView();
+    assert.equal(await ro.readFile("a.txt", 1, 1), "1: hello");
+
+    await ws.close();
+    assert.equal(ro.state, "closed");
+    await assert.rejects(
+      () => ro.readFile("a.txt"),
+      (err) => isKernelError(err, "ENODEV")
+    );
+    await assert.rejects(
+      () => ws.createReadOnlyView(),
+      (err) => isKernelError(err, "ENODEV")
+    );
+  });
 });

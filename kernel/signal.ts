@@ -62,6 +62,15 @@ export class StopControl {
 
   attachChild(child: StopControl): void {
     this.children.add(child);
+    if (this.deliveredSignal && this.deliveredSignal.kind !== "success") {
+      child.raise({
+        kind: "cancelled",
+        reason: `Parent task stopped (${this.deliveredSignal.kind}): ${this.deliveredSignal.reason}`,
+        source: "parent-cascade",
+        immediateAbort: true,
+      });
+      return;
+    }
     if (
       this.winningSignal &&
       (this.winningSignal.kind === "cancelled" ||
@@ -78,6 +87,17 @@ export class StopControl {
 
   detachChild(child: StopControl): void {
     this.children.delete(child);
+  }
+
+  private cascadeCancelToChildren(kind: StopKind, reason: string): void {
+    for (const child of this.children) {
+      child.raise({
+        kind: "cancelled",
+        reason: `Parent task stopped (${kind}): ${reason}`,
+        source: "parent-cascade",
+        immediateAbort: true,
+      });
+    }
   }
 
   raise(input: RaiseStopInput): StopSignal {
@@ -105,16 +125,10 @@ export class StopControl {
       this.controller.abort(candidate.reason);
     }
 
-    // Cascade cancellation down to active child sub-agents
-    if (input.kind !== "success") {
-      for (const child of this.children) {
-        child.raise({
-          kind: "cancelled",
-          reason: `Parent task stopped (${input.kind}): ${input.reason}`,
-          source: "parent-cascade",
-          immediateAbort: hardStop,
-        });
-      }
+    // Only cascade immediately on hard stops; soft guardrails cascade on delivery
+    // so AUD-006 suppressed budget signals never prematurely abort child tasks.
+    if (hardStop && input.kind !== "success") {
+      this.cascadeCancelToChildren(input.kind, input.reason);
     }
 
     return this.winningSignal;
@@ -150,6 +164,9 @@ export class StopControl {
     this.deliveredSignal = pending;
     if (!this.controller.signal.aborted) {
       this.controller.abort(pending.reason);
+    }
+    if (pending.kind !== "success") {
+      this.cascadeCancelToChildren(pending.kind, pending.reason);
     }
     return pending;
   }

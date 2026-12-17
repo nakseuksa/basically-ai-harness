@@ -2,7 +2,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { KernelError } from "../../lib/errno.js";
 import type { Capability } from "../../security/index.js";
 
-export type DeviceState = "created" | "open" | "revoking" | "closed";
+export type DeviceState = "created" | "opening" | "open" | "revoking" | "closed";
 
 export type KernelToolDefinition = ToolDefinition & {
   readonly requiredCapabilities?: readonly Capability[];
@@ -12,15 +12,19 @@ export function attachToolCapabilities<T extends ToolDefinition>(
   tool: T,
   requiredCapabilities: readonly Capability[]
 ): T & { readonly requiredCapabilities: readonly Capability[] } {
-  return Object.assign(tool, { requiredCapabilities });
+  return {
+    ...tool,
+    requiredCapabilities: [...requiredCapabilities],
+  };
 }
 
 /**
- * Managed external device with dual-phase active-operation revocation
- * (inspired by Linux sysfs_dirent s_active):
- * - close() immediately marks state="revoking" so new operations fail with -ENODEV.
- * - waits for in-flight operations to drain before invoking onClose().
- * - close() is idempotent and safe under concurrent calls.
+ * Abstract managed device driver with active-operation revocation
+ * (inspired by Linux sysfs_dirent.s_active):
+ * - Deduplicates concurrent open() calls via opening state & shared promise.
+ * - Prevents resurrection if close() is invoked while open() is in flight.
+ * - close() transitions immediately to "revoking", rejects new ops with -ENODEV,
+ *   waits for in-flight ops to drain, revokes dependent views, then runs onClose() once.
  */
 export abstract class ManagedDevice {
   readonly name: string;
@@ -28,8 +32,13 @@ export abstract class ManagedDevice {
 
   private _state: DeviceState = "created";
   private _activeOps = 0;
-  private drainResolvers: Array<() => void> = [];
+  private rawOpenPromise: Promise<void> | null = null;
+  private openingPromise: Promise<void> | null = null;
   private closingPromise: Promise<void> | null = null;
+  private closeRequested = false;
+  private backendOpened = false;
+  private readonly drainResolvers: Array<() => void> = [];
+  private readonly dependents = new Set<ManagedDevice>();
 
   constructor(name: string, kind: string) {
     this.name = name;
@@ -48,18 +57,70 @@ export abstract class ManagedDevice {
     return this._state === "open";
   }
 
+  protected registerDependent(child: ManagedDevice): void {
+    this.dependents.add(child);
+  }
+
   async open(): Promise<void> {
     if (this._state === "open") {
       return;
     }
-    if (this._state === "revoking" || this._state === "closed") {
+    if (this._state === "opening" && this.openingPromise) {
+      return this.openingPromise;
+    }
+    if (
+      this._state === "revoking" ||
+      this._state === "closed" ||
+      this.closeRequested
+    ) {
       throw new KernelError(
         "ENODEV",
         `Device "${this.name}" (${this.kind}) is already closed and cannot be reopened.`
       );
     }
-    await this.onOpen();
-    this._state = "open";
+
+    this._state = "opening";
+    const rawOpen = (async () => {
+      try {
+        await this.onOpen();
+        this.backendOpened = true;
+      } catch (err) {
+        if (!this.closeRequested && this._state === "opening") {
+          this._state = "created";
+        }
+        throw err;
+      }
+    })();
+    this.rawOpenPromise = rawOpen;
+
+    let fullOpen!: Promise<void>;
+    fullOpen = (async () => {
+      try {
+        await rawOpen;
+      } finally {
+        if (this.rawOpenPromise === rawOpen) {
+          this.rawOpenPromise = null;
+        }
+        if (this.openingPromise === fullOpen) {
+          this.openingPromise = null;
+        }
+      }
+
+      if (this.closeRequested || this._state !== "opening") {
+        if (this.closingPromise) {
+          await this.closingPromise;
+        }
+        throw new KernelError(
+          "ENODEV",
+          `Device "${this.name}" (${this.kind}) was closed while opening.`
+        );
+      }
+
+      this._state = "open";
+    })();
+
+    this.openingPromise = fullOpen;
+    return fullOpen;
   }
 
   protected async withActive<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -91,19 +152,50 @@ export abstract class ManagedDevice {
       return this.closingPromise;
     }
 
-    const wasCreatedOnly = this._state === "created";
+    this.closeRequested = true;
+    const pendingRawOpen = this.rawOpenPromise;
     this._state = "revoking";
 
     this.closingPromise = (async () => {
+      const errors: unknown[] = [];
       try {
+        for (const dep of [...this.dependents]) {
+          this.dependents.delete(dep);
+          try {
+            await dep.close(drainTimeoutMs);
+          } catch (err) {
+            errors.push(err);
+          }
+        }
+
+        if (pendingRawOpen) {
+          await pendingRawOpen.catch(() => {});
+        }
+
         if (this._activeOps > 0) {
           await this.waitForDrain(drainTimeoutMs);
         }
-        if (!wasCreatedOnly) {
-          await this.onClose();
+
+        if (this.backendOpened) {
+          this.backendOpened = false;
+          try {
+            await this.onClose();
+          } catch (err) {
+            errors.push(err);
+          }
         }
       } finally {
         this._state = "closed";
+      }
+
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length > 1) {
+        throw new AggregateError(
+          errors,
+          `Failed to close device "${this.name}" and dependent device(s).`
+        );
       }
     })();
 

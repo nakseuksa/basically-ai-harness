@@ -6,8 +6,10 @@ export {
 } from "./local-hn-server.js";
 export {
   createHnStoriesTool,
+  extractClickedUpvoteResult,
   extractHnStories,
   FRONTPAGE_PATTERN,
+  isFrontpageUrl,
   type HnStoriesToolOptions,
   type StorySummary,
 } from "./tools.js";
@@ -20,5 +22,6 @@ export { verifySuccessfulUpvote } from "./verifier.js";
 export {
   printSupervisedResult,
   runHnUpvoter,
+  type HnUpvoterAttemptState,
   type HnUpvoterOptions,
 } from "./harness.js";

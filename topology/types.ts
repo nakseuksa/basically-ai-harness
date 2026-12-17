@@ -29,6 +29,7 @@ export interface ResolvedCpu {
   readonly isLocal: boolean;
   readonly source: SupplySource;
   readonly priority: number;
+  readonly costKnown?: boolean;
   readonly modelSpec: ModelSpec;
   readonly endpoint: ProviderEndpoint | null;
   readonly capabilities: EffectiveCapabilities;

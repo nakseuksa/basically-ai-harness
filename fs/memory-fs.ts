@@ -1,6 +1,10 @@
 import { KernelError } from "../lib/errno.js";
-import { normalizeSandboxRelativePath } from "./path-lookup.js";
 import {
+  assertNoDeniedSegment,
+  normalizeSandboxRelativePath,
+} from "./path-lookup.js";
+import {
+  DEFAULT_DENIED_DIRS,
   DEFAULT_IGNORED_DIRS,
   DEFAULT_MAX_GREP_FILE_BYTES,
   DEFAULT_MAX_GREP_MATCHES,
@@ -19,6 +23,7 @@ export class MemoryFs implements FileSystem {
   readonly readonly: boolean;
   private readonly files: Map<string, string>;
   private readonly ignoredDirs: ReadonlySet<string>;
+  private readonly deniedDirs: ReadonlySet<string>;
   private readonly maxReadBytes: number;
   private readonly maxGrepFileBytes: number;
   private readonly maxGrepMatches: number;
@@ -30,6 +35,7 @@ export class MemoryFs implements FileSystem {
     this.root = options.root ?? "mem://workspace";
     this.readonly = options.readonly ?? false;
     this.ignoredDirs = options.ignoredDirs ?? DEFAULT_IGNORED_DIRS;
+    this.deniedDirs = options.deniedDirs ?? DEFAULT_DENIED_DIRS;
     this.maxReadBytes = options.maxReadBytes ?? DEFAULT_MAX_READ_FILE_BYTES;
     this.maxGrepFileBytes =
       options.maxGrepFileBytes ?? DEFAULT_MAX_GREP_FILE_BYTES;
@@ -54,6 +60,7 @@ export class MemoryFs implements FileSystem {
         readonly: true,
         backingStore: this.files,
         ignoredDirs: this.ignoredDirs,
+        deniedDirs: this.deniedDirs,
         maxReadBytes: this.maxReadBytes,
         maxGrepFileBytes: this.maxGrepFileBytes,
         maxGrepMatches: this.maxGrepMatches,
@@ -63,11 +70,15 @@ export class MemoryFs implements FileSystem {
 
   private isIgnored(relPath: string): boolean {
     const parts = relPath.split("/");
-    return parts.slice(0, -1).some((seg) => this.ignoredDirs.has(seg));
+    return (
+      parts.some((seg) => this.deniedDirs.has(seg)) ||
+      parts.slice(0, -1).some((seg) => this.ignoredDirs.has(seg))
+    );
   }
 
   async stat(relativePath: string): Promise<FileStat> {
     const norm = normalizeSandboxRelativePath(relativePath);
+    assertNoDeniedSegment(norm, this.deniedDirs);
     const content = this.files.get(norm);
     if (content === undefined) {
       throw new KernelError("ENOENT", `No such file: ${relativePath}`);
@@ -137,6 +148,7 @@ export class MemoryFs implements FileSystem {
     endLine?: number
   ): Promise<string> {
     const norm = normalizeSandboxRelativePath(relativePath);
+    assertNoDeniedSegment(norm, this.deniedDirs);
     const content = this.files.get(norm);
     if (content === undefined) {
       throw new KernelError("ENOENT", `No such file: ${relativePath}`);
@@ -170,6 +182,7 @@ export class MemoryFs implements FileSystem {
     if (!norm) {
       throw new KernelError("EINVAL", "Path must name a file.");
     }
+    assertNoDeniedSegment(norm, this.deniedDirs);
     this.files.set(norm, content);
   }
 
@@ -188,6 +201,7 @@ export class MemoryFs implements FileSystem {
       throw new KernelError("EINVAL", "oldText must not be empty.");
     }
     const norm = normalizeSandboxRelativePath(relativePath);
+    assertNoDeniedSegment(norm, this.deniedDirs);
     const content = this.files.get(norm);
     if (content === undefined) {
       throw new KernelError("ENOENT", `No such file: ${relativePath}`);

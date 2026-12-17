@@ -57,13 +57,13 @@ export class HarnessKernel {
 
   private createModuleContext(
     owner: string,
-    record: { policyNames: string[] }
+    record: { policies: SecurityPolicy[] }
   ): KernelModuleContext {
     return {
       topology: this.topology,
       addSecurityPolicy: (policy) => {
         this.securityPolicies.push(policy);
-        record.policyNames.push(policy.name);
+        record.policies.push(policy);
       },
       registerHook: (entry) => {
         this.globalHooks.register({
@@ -74,12 +74,16 @@ export class HarnessKernel {
     };
   }
 
-  private cleanupOwner(owner: string, policyNames: readonly string[]): void {
+  private cleanupOwner(
+    owner: string,
+    policies: readonly SecurityPolicy[]
+  ): void {
     this.globalHooks.unregisterByOwner(owner);
-    if (policyNames.length > 0) {
-      const toRemove = new Set(policyNames);
+    if (policies.length > 0) {
+      // Remove strictly by object identity so identically named kernel/other policies stay intact
+      const ownedPolicies = new Set<SecurityPolicy>(policies);
       for (let i = this.securityPolicies.length - 1; i >= 0; i--) {
-        if (toRemove.has(this.securityPolicies[i]!.name)) {
+        if (ownedPolicies.has(this.securityPolicies[i]!)) {
           this.securityPolicies.splice(i, 1);
         }
       }
@@ -87,8 +91,10 @@ export class HarnessKernel {
   }
 
   async loadModule(mod: KernelModule): Promise<void> {
-    await this.modules.load(mod, (owner, rec) =>
-      this.createModuleContext(owner, rec)
+    await this.modules.load(
+      mod,
+      (owner, rec) => this.createModuleContext(owner, rec),
+      (owner, policies) => this.cleanupOwner(owner, policies)
     );
   }
 
@@ -96,7 +102,7 @@ export class HarnessKernel {
     await this.modules.unload(
       name,
       (owner, rec) => this.createModuleContext(owner, rec),
-      (owner, policyNames) => this.cleanupOwner(owner, policyNames)
+      (owner, policies) => this.cleanupOwner(owner, policies)
     );
   }
 
@@ -168,7 +174,7 @@ export class HarnessKernel {
   async shutdown(): Promise<void> {
     await this.modules.unloadAll(
       (owner, rec) => this.createModuleContext(owner, rec),
-      (owner, policyNames) => this.cleanupOwner(owner, policyNames)
+      (owner, policies) => this.cleanupOwner(owner, policies)
     );
   }
 }
@@ -177,7 +183,7 @@ export class HarnessKernel {
  * Staged kernel bootstrap (analogous to Linux start_kernel()):
  * 1. arch + topology
  * 2. default security & core subsystems
- * 3. declared KernelModules in order
+ * 3. declared KernelModules in order (rolls back previously loaded modules on failure)
  */
 export async function bootKernel(
   options: BootKernelOptions = {}
@@ -189,8 +195,13 @@ export async function bootKernel(
     options.defaultSecurityPolicies ?? []
   );
 
-  for (const mod of options.modules ?? []) {
-    await kernel.loadModule(mod);
+  try {
+    for (const mod of options.modules ?? []) {
+      await kernel.loadModule(mod);
+    }
+  } catch (err) {
+    await kernel.shutdown().catch(() => {});
+    throw err;
   }
 
   return kernel;

@@ -8,8 +8,12 @@ async function main() {
   const customTarget = process.env.TARGET_URL?.trim();
 
   if (customTarget) {
+    const targetOrigin = new URL(customTarget).origin;
     const task = `Go to ${customTarget}, call browser_get_stories, and upvote the highest-ranked unvoted story using selector a[id="up_STORYID"].`;
     const result = await runHnUpvoter(task, model, {
+      browserOptions: {
+        navigationPolicy: { allowedOrigins: [targetOrigin] },
+      },
       verify: verifySuccessfulUpvote,
       maxAttempts: 2,
     });
@@ -23,6 +27,9 @@ async function main() {
     const task = `Go to ${localServer.baseUrl}, call browser_get_stories, and upvote the highest-ranked unvoted story using selector a[id="up_STORYID"].`;
     const result = await runHnUpvoter(task, model, {
       autoLogin: { username: DEMO_USER, password: DEMO_PASS },
+      browserOptions: {
+        navigationPolicy: { allowedOrigins: [localServer.baseUrl] },
+      },
       // AUD-001: Prefer server ground-truth verification on local sandbox
       verify: (exec) => {
         if (localServer.isVoted("102") || localServer.isVoted("103")) {

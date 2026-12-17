@@ -9,6 +9,7 @@ import {
   type CreateTaskOptions,
   type TaskExecutionResult,
 } from "../kernel/index.js";
+import { KernelError } from "../lib/errno.js";
 import type { ComputeRuntime, ResolveOptions } from "../topology/index.js";
 
 export interface VerifyResult {
@@ -83,14 +84,28 @@ You MUST address this failure explicitly using the available tools instead of gu
  *
  * - Reuses the same ComputeRuntime across attempts (AUD-035).
  * - Supports both job-scoped resources (e.g., WorkspaceDevice persisting across retries)
- *   and per-attempt owned resources (e.g., fresh BrowserDevice closed after each attempt).
+ *   and per-attempt owned resources (e.g., fresh BrowserDevice kept open through verify()
+ *   so verifiers can inspect live DOM/device state, then deterministically closed in finally).
  */
 export async function runSupervised<TState = unknown>(
   options: SupervisedOptions<TState>
 ): Promise<SupervisedResult> {
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 1);
+  const rawMax = options.maxAttempts ?? 1;
+  if (
+    typeof rawMax !== "number" ||
+    !Number.isFinite(rawMax) ||
+    !Number.isInteger(rawMax) ||
+    rawMax < 1
+  ) {
+    throw new KernelError(
+      "EINVAL",
+      `Invalid maxAttempts: expected positive integer >= 1, got ${String(rawMax)}.`
+    );
+  }
+  const maxAttempts = rawMax;
   let lastFailureReason: string | null = null;
   let lastTraceSummary: string | null = null;
+  let jobPrimaryError: unknown = undefined;
 
   try {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -106,54 +121,85 @@ export async function runSupervised<TState = unknown>(
         attemptTask.resources.borrowFrom(options.jobResources);
       }
 
-      let setup: AttemptSetupResult<TState>;
+      let attemptFinalState: "completed" | "aborted" | "failed" = "failed";
+      let attemptPrimaryError: unknown = undefined;
+      let current: SupervisedResult | null = null;
+
       try {
-        setup = await options.setupAttempt({
+        const setup = await options.setupAttempt({
           attempt,
           runtime: options.runtime,
           task: attemptTask,
         });
+
+        const exec = await executeTask({
+          runtime: options.runtime,
+          model: options.model,
+          prompt: effectivePrompt,
+          tools: setup.tools,
+          task: attemptTask,
+          cwd: options.cwd,
+          resolveOptions: options.resolveOptions,
+          autoExit: false,
+        });
+
+        attemptFinalState =
+          exec.stoppedBy === "model" || exec.stoppedBy === "success"
+            ? "completed"
+            : "aborted";
+
+        // Verify while attempt-owned devices (e.g. BrowserDevice) are still open for live inspection
+        const verification = options.verify
+          ? await options.verify(exec, setup.state)
+          : null;
+
+        const modelLabel = `${exec.resolvedCpu.providerId}/${exec.resolvedCpu.wireModelId}`;
+        current = {
+          ...exec,
+          task: options.prompt,
+          model: modelLabel,
+          attempts: attempt,
+          verification,
+        };
       } catch (err) {
-        await exitTask(attemptTask, "failed");
+        attemptFinalState = "failed";
+        attemptPrimaryError = err;
         throw err;
+      } finally {
+        try {
+          await exitTask(attemptTask, attemptFinalState);
+        } catch (exitErr) {
+          if (attemptPrimaryError === undefined) {
+            throw exitErr;
+          }
+        }
       }
 
-      const exec = await executeTask({
-        runtime: options.runtime,
-        model: options.model,
-        prompt: effectivePrompt,
-        tools: setup.tools,
-        task: attemptTask,
-        cwd: options.cwd,
-        resolveOptions: options.resolveOptions,
-        autoExit: true,
-      });
-
-      const verification = options.verify
-        ? await options.verify(exec, setup.state)
-        : null;
-
-      const modelLabel = `${exec.resolvedCpu.providerId}/${exec.resolvedCpu.wireModelId}`;
-      const current: SupervisedResult = {
-        ...exec,
-        task: options.prompt,
-        model: modelLabel,
-        attempts: attempt,
-        verification,
-      };
-
-      if (!verification || verification.passed || attempt === maxAttempts) {
+      if (
+        !current.verification ||
+        current.verification.passed ||
+        attempt === maxAttempts
+      ) {
         return current;
       }
 
-      lastFailureReason = verification.reason;
-      lastTraceSummary = summarizeTrace(exec.trace);
+      lastFailureReason = current.verification.reason;
+      lastTraceSummary = summarizeTrace(current.trace);
     }
 
     throw new Error("Supervisor finished without producing a result");
+  } catch (err) {
+    jobPrimaryError = err;
+    throw err;
   } finally {
     if (options.jobResources) {
-      await options.jobResources.releaseAll();
+      try {
+        await options.jobResources.releaseAll();
+      } catch (releaseErr) {
+        if (jobPrimaryError === undefined) {
+          throw releaseErr;
+        }
+      }
     }
   }
 }

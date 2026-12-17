@@ -1,6 +1,8 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   buildOpenAiCompatPiModel,
+  clonePiModelWithOverrides,
+  createModelSpecFromPiModel,
   isLocalEndpoint,
   OPENROUTER_BASE_URL,
   OPENROUTER_PROVIDER_ID,
@@ -74,10 +76,21 @@ function matchesFilter(candidate: ResolvedCpu, filter?: RouteFilter): boolean {
   return true;
 }
 
+function finiteOrInf(value: number): number {
+  return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+}
+
+function compareNumbers(a: number, b: number): number {
+  const na = finiteOrInf(a);
+  const nb = finiteOrInf(b);
+  if (na === nb) return 0;
+  return na < nb ? -1 : 1;
+}
+
 function compareByPriority(a: ResolvedCpu, b: ResolvedCpu): number {
   return (
     SOURCE_RANK[a.source] - SOURCE_RANK[b.source] ||
-    a.priority - b.priority ||
+    compareNumbers(a.priority, b.priority) ||
     a.providerId.localeCompare(b.providerId)
   );
 }
@@ -91,9 +104,15 @@ function compareCandidates(
     return policy(a, b);
   }
   if (policy === "cost-first") {
-    const costA = a.capabilities.cost.input + a.capabilities.cost.output;
-    const costB = b.capabilities.cost.input + b.capabilities.cost.output;
-    return costA - costB || compareByPriority(a, b);
+    const costA =
+      a.costKnown === false
+        ? Number.POSITIVE_INFINITY
+        : finiteOrInf(a.capabilities.cost.input + a.capabilities.cost.output);
+    const costB =
+      b.costKnown === false
+        ? Number.POSITIVE_INFINITY
+        : finiteOrInf(b.capabilities.cost.input + b.capabilities.cost.output);
+    return compareNumbers(costA, costB) || compareByPriority(a, b);
   }
   if (policy === "local-first") {
     if (a.isLocal !== b.isLocal) {
@@ -144,9 +163,12 @@ export class TopologyRouter {
     if (isPiModelObject(ref)) {
       const spec = this.models.resolve(ref.id);
       const arch = this.providers.get(ref.provider);
+      const endpoint = arch ? arch.detect(env) : null;
       const isLocal =
-        arch?.alwaysActive === true ||
-        (ref.baseUrl ? isLocalEndpoint(ref.baseUrl) : false);
+        endpoint !== null
+          ? endpoint.isLocal
+          : arch?.alwaysActive === true ||
+            (ref.baseUrl ? isLocalEndpoint(ref.baseUrl) : false);
       const resolved: ResolvedCpu = {
         canonicalModelId: spec.canonicalId,
         providerId: ref.provider,
@@ -154,8 +176,9 @@ export class TopologyRouter {
         isLocal,
         source: "passthrough",
         priority: arch?.priority ?? 0,
+        costKnown: true,
         modelSpec: spec,
-        endpoint: arch ? arch.detect(env) : null,
+        endpoint,
         capabilities: {
           contextWindow: ref.contextWindow,
           maxTokens: ref.maxTokens,
@@ -240,18 +263,21 @@ export class TopologyRouter {
         }
       }
 
-      const resolvedSpec = spec ?? this.models.resolve(parsed.modelId);
       let source: SupplySource | null = null;
       let supply: SupplyDeclaration | null = null;
       let catalogModel: Model<Api> | undefined;
+      let resolvedSpec = spec;
 
       if (explicitSupply) {
         source = "explicit";
         supply = explicitSupply;
+        resolvedSpec = spec ?? this.models.resolve(parsed.modelId);
       } else {
         catalogModel = arch.lookupCatalogModel?.(parsed.modelId, this.catalog);
         if (catalogModel) {
           source = "catalog";
+          resolvedSpec =
+            spec ?? createModelSpecFromPiModel(parsed.modelId, catalogModel);
           supply = {
             canonicalModelId: resolvedSpec.canonicalId,
             providerId: arch.id,
@@ -266,6 +292,7 @@ export class TopologyRouter {
           };
         } else if (arch.supportsWildcard) {
           source = "wildcard";
+          resolvedSpec = spec ?? this.models.resolve(parsed.modelId);
           supply = {
             canonicalModelId: resolvedSpec.canonicalId,
             providerId: arch.id,
@@ -275,7 +302,7 @@ export class TopologyRouter {
         }
       }
 
-      if (!source || !supply) {
+      if (!source || !supply || !resolvedSpec) {
         continue;
       }
 
@@ -292,20 +319,24 @@ export class TopologyRouter {
         throw new KernelError("EINVAL", `[${fatal.code}] ${fatal.message}`);
       }
 
-      const piModel =
-        catalogModel ??
-        (arch.buildPiModel
-          ? arch.buildPiModel(resolvedSpec, supply, endpoint, this.catalog)
-          : buildOpenAiCompatPiModel(
-              resolvedSpec,
-              supply.wireModelId,
-              arch.id,
-              endpoint?.baseUrl ?? OPENROUTER_BASE_URL,
-              supply.overrides
-            ));
+      const piModel = catalogModel
+        ? clonePiModelWithOverrides(catalogModel, resolvedSpec, supply.overrides)
+        : arch.buildPiModel
+        ? arch.buildPiModel(resolvedSpec, supply, endpoint, this.catalog)
+        : buildOpenAiCompatPiModel(
+            resolvedSpec,
+            supply.wireModelId,
+            arch.id,
+            endpoint?.baseUrl ?? OPENROUTER_BASE_URL,
+            supply.overrides
+          );
 
       const capabilities = mergeCapabilities(resolvedSpec, supply.overrides);
       const quirks = mergeQuirks(resolvedSpec, arch);
+      const costKnown =
+        source === "catalog" ||
+        supply.overrides?.cost !== undefined ||
+        spec !== undefined;
 
       const candidate: ResolvedCpu = {
         canonicalModelId: resolvedSpec.canonicalId,
@@ -314,6 +345,7 @@ export class TopologyRouter {
         isLocal: endpoint?.isLocal ?? arch.alwaysActive ?? false,
         source,
         priority: supply.priority,
+        costKnown,
         modelSpec: resolvedSpec,
         endpoint,
         capabilities,

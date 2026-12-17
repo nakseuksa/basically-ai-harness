@@ -1,5 +1,6 @@
 import { contentText, type AssistantMessage } from "@earendil-works/pi-ai";
 import type {
+  AgentSession,
   AgentSessionEvent,
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
@@ -74,100 +75,111 @@ function extractToolResultText(result: unknown): string {
  * 2. Compiles task subsystems (security, mm, rlimit, signal, hooks) onto an isolated Pi AgentSession.
  * 3. Drives AuditContext from Pi lifecycle events.
  * 4. Enforces timeout / external AbortSignal with cascade cancellation to children.
- * 5. Deterministically disposes Pi session and releases owned resources on exit.
+ * 5. Deterministically disposes Pi session and releases owned resources on EVERY exit path
+ *    (including pre-session route/init errors).
  */
 export async function executeTask(
   options: ExecuteTaskOptions
 ): Promise<TaskExecutionResult> {
   const task = options.task ?? createRootTask(options.taskOptions);
-  const resolvedCpu = options.runtime.resolve(options.model, {
-    ...options.resolveOptions,
-    audit: task.audit,
-  });
 
-  const { session } = await createManagedPiSession({
-    runtime: options.runtime,
-    model: resolvedCpu.piModel,
-    task,
-    tools: options.tools,
-    cwd: options.cwd,
-    extraPiExtensions: options.extraPiExtensions,
-  });
-
-  let modelError: string | null = null;
+  let session: AgentSession | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let onAbort: (() => void) | undefined;
   let timeoutTimer: NodeJS.Timeout | undefined;
-
-  const onAbort = () => {
-    void session.abort();
-  };
-  task.stop.abortSignal.addEventListener("abort", onAbort, { once: true });
-
-  if (task.limits.timeoutMs && task.limits.timeoutMs > 0) {
-    timeoutTimer = setTimeout(() => {
-      task.stop.raise({
-        kind: "timeout",
-        reason: `Task timed out after ${task.limits.timeoutMs}ms`,
-        source: "rlimit:timeout",
-        immediateAbort: true,
-      });
-    }, task.limits.timeoutMs);
-  }
-
-  const handleEvent = (event: AgentSessionEvent) => {
-    switch (event.type) {
-      case "turn_start": {
-        task.state = "running";
-        task.audit.beginTurn(session.messages.length);
-        break;
-      }
-      case "message_end": {
-        if (event.message.role === "assistant") {
-          const msg = event.message as AssistantMessage;
-          if (msg.stopReason === "error" && msg.errorMessage) {
-            modelError = msg.errorMessage;
-          }
-        }
-        break;
-      }
-      case "tool_execution_start": {
-        task.state = "waiting_tool";
-        const args =
-          event.args && typeof event.args === "object"
-            ? (event.args as Record<string, unknown>)
-            : {};
-        task.audit.beginSyscall(event.toolCallId, event.toolName, args);
-        break;
-      }
-      case "tool_execution_end": {
-        task.state = "running";
-        task.audit.endSyscall(
-          event.toolCallId,
-          event.toolName,
-          extractToolResultText(event.result),
-          event.isError
-        );
-        break;
-      }
-      case "turn_end": {
-        const msg =
-          event.message.role === "assistant"
-            ? (event.message as AssistantMessage)
-            : undefined;
-        const emptyAbortedTurn =
-          msg?.stopReason === "aborted" &&
-          task.audit.getCurrentToolCount() === 0 &&
-          contentText(msg.content).trim() === "";
-        task.audit.endTurn({ skip: emptyAbortedTurn });
-        break;
-      }
-    }
-  };
-
-  const unsubscribe = session.subscribe(handleEvent);
-  let finalState: "completed" | "aborted" | "failed" = "completed";
+  let modelError: string | null = null;
+  let finalState: "completed" | "aborted" | "failed" = "failed";
+  let primaryError: unknown = undefined;
 
   try {
+    const resolvedCpu = options.runtime.resolve(options.model, {
+      ...options.resolveOptions,
+      audit: task.audit,
+    });
+
+    const created = await createManagedPiSession({
+      runtime: options.runtime,
+      model: resolvedCpu.piModel,
+      task,
+      tools: options.tools,
+      cwd: options.cwd,
+      extraPiExtensions: options.extraPiExtensions,
+    });
+    session = created.session;
+
+    onAbort = () => {
+      void session?.abort();
+    };
+    task.stop.abortSignal.addEventListener("abort", onAbort, { once: true });
+
+    if (task.limits.timeoutMs && task.limits.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        task.stop.raise({
+          kind: "timeout",
+          reason: `Task timed out after ${task.limits.timeoutMs}ms`,
+          source: "rlimit:timeout",
+          immediateAbort: true,
+        });
+      }, task.limits.timeoutMs);
+    }
+
+    const activeSession = session;
+    const handleEvent = (event: AgentSessionEvent) => {
+      switch (event.type) {
+        case "turn_start": {
+          task.state = "running";
+          task.audit.beginTurn(activeSession.messages.length);
+          break;
+        }
+        case "message_end": {
+          if (event.message.role === "assistant") {
+            const msg = event.message as AssistantMessage;
+            if (msg.stopReason === "error" && msg.errorMessage) {
+              modelError = msg.errorMessage;
+            } else {
+              // Clear transient errors once Pi's auto-retry succeeds
+              modelError = null;
+            }
+          }
+          break;
+        }
+        case "tool_execution_start": {
+          task.state = "waiting_tool";
+          const args =
+            event.args && typeof event.args === "object"
+              ? (event.args as Record<string, unknown>)
+              : {};
+          task.audit.beginSyscall(event.toolCallId, event.toolName, args);
+          break;
+        }
+        case "tool_execution_end": {
+          task.state = "running";
+          task.audit.endSyscall(
+            event.toolCallId,
+            event.toolName,
+            extractToolResultText(event.result),
+            event.isError
+          );
+          break;
+        }
+        case "turn_end": {
+          const msg =
+            event.message.role === "assistant"
+              ? (event.message as AssistantMessage)
+              : undefined;
+          const emptyAbortedTurn =
+            msg?.stopReason === "aborted" &&
+            task.audit.getCurrentToolCount() === 0 &&
+            contentText(msg.content).trim() === "";
+          task.audit.endTurn({ skip: emptyAbortedTurn });
+          break;
+        }
+      }
+    };
+
+    unsubscribe = activeSession.subscribe(handleEvent);
     task.state = "running";
+
     if (task.stop.isPending) {
       const preStop = task.stop.deliver("before_llm");
       if (preStop) {
@@ -185,7 +197,7 @@ export async function executeTask(
       }
     }
 
-    await session.prompt(options.prompt);
+    await activeSession.prompt(options.prompt);
 
     const stopSignal = task.stop.delivered ?? task.stop.getWinningSignal();
     if (stopSignal) {
@@ -212,7 +224,7 @@ export async function executeTask(
     return {
       taskId: task.id,
       traceId: task.audit.traceId,
-      answer: session.getLastAssistantText() ?? "(no response)",
+      answer: activeSession.getLastAssistantText() ?? "(no response)",
       iterations: turns.length,
       trace: turns,
       stoppedBy: "model",
@@ -221,14 +233,23 @@ export async function executeTask(
     };
   } catch (err) {
     finalState = "failed";
+    primaryError = err;
     throw err;
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
-    task.stop.abortSignal.removeEventListener("abort", onAbort);
-    unsubscribe();
-    session.dispose();
+    if (onAbort) {
+      task.stop.abortSignal.removeEventListener("abort", onAbort);
+    }
+    unsubscribe?.();
+    session?.dispose();
     if (options.autoExit !== false) {
-      await exitTask(task, finalState, options.parentTask);
+      try {
+        await exitTask(task, finalState, options.parentTask);
+      } catch (exitErr) {
+        if (primaryError === undefined) {
+          throw exitErr;
+        }
+      }
     }
   }
 }
