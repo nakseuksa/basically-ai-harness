@@ -10,7 +10,9 @@ export type KernelErrorCode =
   | "ETIMEDOUT"
   | "ECANCELED"
   | "ENOSYS"
-  | "EBUSY";
+  | "EBUSY"
+  | "EAGAIN"
+  | "EIO";
 
 export class KernelError extends Error {
   readonly code: KernelErrorCode;
