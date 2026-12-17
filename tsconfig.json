@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "outDir": "dist"
   },
-  "include": ["agent", "eval", "tests"]
+  "include": ["lib", "arch", "agent", "eval", "tests"]
 }
