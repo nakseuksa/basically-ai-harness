@@ -7,5 +7,5 @@
     "skipLibCheck": true,
     "outDir": "dist"
   },
-  "include": ["lib", "arch", "audit", "topology", "security", "mm", "fs", "drivers", "kernel", "init", "agent", "eval", "tests"]
+  "include": ["lib", "arch", "audit", "topology", "security", "mm", "fs", "drivers", "kernel", "init", "userland", "agent", "eval", "tests"]
 }
